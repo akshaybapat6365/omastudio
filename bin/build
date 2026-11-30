@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+JOBS="${OMASTUDIO_BUILD_JOBS:-$(nproc)}"
+mkdir -p "$ROOT/build"
+cd "$ROOT/build"
+
+qmake6 "$ROOT/omastudio.pro"
+make -j"$JOBS"
+
+echo "Built $ROOT/build/omastudio"

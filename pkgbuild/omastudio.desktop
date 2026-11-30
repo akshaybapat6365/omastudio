@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Studio Audio
+Name[da]=Studio Lyd
+Comment=Control Studio Ultra speaker DSP, 3D soundstage and live acoustic visualizations
+Comment[da]=Styr Studio Ultra højttaler-DSP, 3D-lydbillede og akustiske visualiseringer i realtid
+Exec=omastudio
+Icon=omastudio
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;Settings;
+Keywords=audio;speakers;dsp;eq;soundstage;studio;omarchy;
+Keywords[da]=lyd;højttalere;dsp;eq;lydbillede;studio;omarchy;
+StartupWMClass=omastudio
+StartupNotify=true
