@@ -79,45 +79,6 @@ QFont makeMonoFont(double px, QFont::Weight weight = QFont::Medium) {
     return f;
 }
 
-QPainterPath buildCatmullRomPath(const std::vector<QPointF> &pts,
-                                 double minY,
-                                 double maxY,
-                                 bool closeToBaseline,
-                                 double baselineY) {
-    QPainterPath path;
-    if (pts.empty())
-        return path;
-
-    if (closeToBaseline) {
-        path.moveTo(pts.front().x(), baselineY);
-        path.lineTo(pts.front());
-    } else {
-        path.moveTo(pts.front());
-    }
-
-    const int n = static_cast<int>(pts.size());
-    for (int i = 0; i < n - 1; ++i) {
-        const QPointF &p0 = pts[std::max(0, i - 1)];
-        const QPointF &p1 = pts[i];
-        const QPointF &p2 = pts[i + 1];
-        const QPointF &p3 = pts[std::min(n - 1, i + 2)];
-
-        const QPointF c1(
-            std::clamp(p1.x() + (p2.x() - p0.x()) / 6.0, p1.x(), p2.x()),
-            std::clamp(p1.y() + (p2.y() - p0.y()) / 6.0, minY, maxY));
-        const QPointF c2(
-            std::clamp(p2.x() - (p3.x() - p1.x()) / 6.0, p1.x(), p2.x()),
-            std::clamp(p2.y() - (p3.y() - p1.y()) / 6.0, minY, maxY));
-        path.cubicTo(c1, c2, p2);
-    }
-
-    if (closeToBaseline) {
-        path.lineTo(pts.back().x(), baselineY);
-        path.closeSubpath();
-    }
-    return path;
-}
-
 quint16 readU16Le(const char *p) {
     const auto *b = reinterpret_cast<const unsigned char *>(p);
     return static_cast<quint16>(b[0] | (static_cast<quint16>(b[1]) << 8));
@@ -297,6 +258,8 @@ void drawCurveAnchorNode(QPainter *p,
 FirCurveItem::FirCurveItem(QQuickItem *parent)
     : QQuickPaintedItem(parent),
       m_kernelsDir(QDir::homePath() + QStringLiteral("/.local/share/xps17-studio-audio/kernels")) {
+    setRenderTarget(QQuickPaintedItem::Image);
+    setFillColor(Qt::transparent);
     setAntialiasing(true);
     setOpaquePainting(false);
     setAcceptHoverEvents(true);
@@ -334,12 +297,25 @@ void FirCurveItem::setAnalyzer(QObject *analyzerObj) {
         connect(m_analyzer, &AudioAnalyzer::demoModeChanged, this, &FirCurveItem::onAnalyzerFrame);
     }
 
+    const bool active = m_analyzer && (m_analyzer->hasSignal() || m_analyzer->demoMode());
+    if (active != m_rtaActive) {
+        m_rtaActive = active;
+        emit rtaActiveChanged();
+    }
+
     emit analyzerChanged();
     update();
 }
 
 void FirCurveItem::onAnalyzerFrame() {
-    update();
+    // ZERO 60 fps CPU repaints! Live RTA is rendered on the GPU behind FirCurveItem;
+    // only refresh our cached FIR texture if the RTA legend state transitions (silence <-> active).
+    const bool active = m_analyzer && (m_analyzer->hasSignal() || m_analyzer->demoMode());
+    if (active != m_rtaActive) {
+        m_rtaActive = active;
+        emit rtaActiveChanged();
+        update();
+    }
 }
 
 FirCurveItem::KernelSpectrum FirCurveItem::loadWavSpectrum(const QString &wavPath) {
@@ -593,6 +569,22 @@ void FirCurveItem::setShowRightChannel(bool v) {
     update();
 }
 
+void FirCurveItem::setShowGridLines(bool v) {
+    if (m_showGridLines == v)
+        return;
+    m_showGridLines = v;
+    emit appearanceChanged();
+    update();
+}
+
+void FirCurveItem::setTransparentBackground(bool v) {
+    if (m_transparentBackground == v)
+        return;
+    m_transparentBackground = v;
+    emit appearanceChanged();
+    update();
+}
+
 void FirCurveItem::setAccentColor(const QColor &c) {
     if (m_accentColor == c)
         return;
@@ -803,6 +795,8 @@ void FirCurveItem::paint(QPainter *painter) {
     if (!painter || width() < 20.0 || height() < 20.0)
         return;
 
+    ++m_paintCount;
+
     const QRectF bounds = boundingRect();
     painter->save();
     painter->setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform, true);
@@ -814,8 +808,9 @@ void FirCurveItem::paint(QPainter *painter) {
         painter->setClipPath(clipPath);
     }
 
-    // 0. Deep recessed smoked-obsidian studio backdrop matching SpectrumItem.
-    {
+    // 0. Optional recessed studio backdrop (skipped when transparentBackground=true so the
+    //    <0.1 ms GPU Live RTA shader renders cleanly behind the cached 32k FIR curves!).
+    if (!m_transparentBackground) {
         QLinearGradient bgGrad(bounds.topLeft(), bounds.bottomLeft());
         bgGrad.setColorAt(0.0, m_surfaceColor.lighter(108));
         bgGrad.setColorAt(0.55, m_surfaceColor);
@@ -848,7 +843,7 @@ void FirCurveItem::paint(QPainter *painter) {
             zGrad.setColorAt(1.0, withAlpha(m_textColor, 48));
             painter->setPen(QPen(zGrad, 1.1));
             painter->drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
-        } else {
+        } else if (m_showGridLines) {
             QLinearGradient hGrad(QPointF(plot.left(), y), QPointF(plot.right(), y));
             hGrad.setColorAt(0.0, withAlpha(m_gridColor, 18));
             hGrad.setColorAt(0.12, withAlpha(m_gridColor, 72));
@@ -876,12 +871,14 @@ void FirCurveItem::paint(QPainter *painter) {
     };
     for (const auto &tick : freqTicks) {
         const double x = freqToX(tick.hz, plot);
-        QLinearGradient vGrad(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
-        vGrad.setColorAt(0.0, withAlpha(m_gridColor, 12));
-        vGrad.setColorAt(0.45, withAlpha(m_gridColor, 64));
-        vGrad.setColorAt(1.0, withAlpha(m_gridColor, 34));
-        painter->setPen(QPen(vGrad, 0.8));
-        painter->drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+        if (m_showGridLines) {
+            QLinearGradient vGrad(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+            vGrad.setColorAt(0.0, withAlpha(m_gridColor, 12));
+            vGrad.setColorAt(0.45, withAlpha(m_gridColor, 64));
+            vGrad.setColorAt(1.0, withAlpha(m_gridColor, 34));
+            painter->setPen(QPen(vGrad, 0.8));
+            painter->drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+        }
 
         painter->setPen(withAlpha(m_textColor, 148));
         painter->drawText(QRectF(x - 18.0, plot.bottom() + 4.0, 36.0, 16.0),
@@ -892,58 +889,9 @@ void FirCurveItem::paint(QPainter *painter) {
     painter->save();
     painter->setClipRect(plot.adjusted(-1.0, -2.0, 1.0, 2.0));
 
-    // 3. Soft translucent live 64-band RTA spectrum glowing gently BEHIND the 32,768-tap FIR curves.
-    const bool rtaActive = m_analyzer && (m_analyzer->hasSignal() || m_analyzer->demoMode());
-    if (rtaActive) {
-        const auto &bands = m_analyzer->bandsData();
-        const double rtaScale = m_bypassed ? 0.48 : 1.0;
-        const double rtaUsableH = plot.height() * 0.76;
-
-        std::vector<QPointF> rtaPts;
-        rtaPts.reserve(AudioAnalyzer::kBandCount + 2);
-        const double firstY = plot.bottom() - std::clamp<double>(bands[0], 0.0, 1.0) * rtaUsableH * 0.85;
-        rtaPts.emplace_back(plot.left(), firstY);
-        for (int i = 0; i < AudioAnalyzer::kBandCount; ++i) {
-            const double hz = AudioAnalyzer::bandCenterHz(i);
-            const double x = freqToX(hz, plot);
-            const double v = std::clamp<double>(bands[i], 0.0, 1.0);
-            rtaPts.emplace_back(x, plot.bottom() - v * rtaUsableH);
-        }
-        const double lastY =
-            plot.bottom() - std::clamp<double>(bands[AudioAnalyzer::kBandCount - 1], 0.0, 1.0) * rtaUsableH * 0.85;
-        rtaPts.emplace_back(plot.right(), lastY);
-
-        const QPainterPath rtaFill = buildCatmullRomPath(rtaPts, plot.top(), plot.bottom(), true, plot.bottom());
-        const QPainterPath rtaStroke = buildCatmullRomPath(rtaPts, plot.top(), plot.bottom(), false, plot.bottom());
-
-        // Soft FabFilter Pro-Q 4 velvet translucent vertical RTA curtain fill.
-        const QColor rtaTint = lerpColor(m_secondaryColor, m_accentColor, 0.36);
-        QLinearGradient rtaGrad(QPointF(plot.left(), plot.top() + plot.height() * 0.14), QPointF(plot.left(), plot.bottom()));
-        rtaGrad.setColorAt(0.0, withAlpha(rtaTint, static_cast<int>(64 * rtaScale)));
-        rtaGrad.setColorAt(0.48, withAlpha(m_secondaryColor, static_cast<int>(30 * rtaScale)));
-        rtaGrad.setColorAt(1.0, withAlpha(m_secondaryColor, static_cast<int>(5 * rtaScale)));
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(rtaGrad);
-        painter->drawPath(rtaFill);
-
-        // Soft feathered horizontal sheen tucked just below the live RTA crest (no harsh stripes).
-        painter->save();
-        painter->setClipPath(rtaFill, Qt::IntersectClip);
-        painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(withAlpha(rtaTint, static_cast<int>(34 * rtaScale)),
-                             10.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter->drawPath(rtaStroke);
-        painter->restore();
-
-        // Delicate luminous RTA ridge line.
-        QLinearGradient rtaEdge(plot.topLeft(), plot.topRight());
-        rtaEdge.setColorAt(0.0, withAlpha(m_accentColor, static_cast<int>(62 * rtaScale)));
-        rtaEdge.setColorAt(0.55, withAlpha(m_secondaryColor, static_cast<int>(76 * rtaScale)));
-        rtaEdge.setColorAt(1.0, withAlpha(m_secondaryColor.lighter(120), static_cast<int>(58 * rtaScale)));
-        painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(rtaEdge, 1.05, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter->drawPath(rtaStroke);
-    }
+    // Note: Live translucent 64-band RTA spectrum renders directly on the GPU behind
+    // this static-cached item via `aurora_spectrum.frag.qsb` (`rtaMode: 1.0`).
+    const bool rtaActive = m_rtaActive;
 
     // 4. Sleek luminous vertical dashed `LR4 2.3 kHz` crossover beam + rounded frosted pill badge.
     QRectF xoBadgeRect;

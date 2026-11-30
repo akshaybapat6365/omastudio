@@ -11,9 +11,13 @@
 class AudioAnalyzer;
 
 // Renders the real 32,768-tap Left/Right IEEE float32 FIR impulse response
-// transformed via pure C++ radix-2 FFT, modulated live at 60 fps by the active
-// Studio Ultra v2.0 DSP controls, layered over a soft translucent 64-band live
-// RTA spectrum with glowing interactive curve anchors and hover glass readout.
+// transformed via pure C++ radix-2 FFT, modulated live by the active Studio Ultra
+// DSP controls with glowing interactive curve anchors and hover glass readout.
+//
+// Static-cached via QQuickPaintedItem::Image: repaints ONLY when profile, DSP
+// knobs, hover position, palette, or geometry changes (ZERO 60 fps CPU repaints
+// during playback; live translucent RTA renders behind it on the GPU via
+// `aurora_spectrum.frag.qsb` with `rtaMode: 1.0`).
 class FirCurveItem : public QQuickPaintedItem {
     Q_OBJECT
     Q_PROPERTY(QObject *analyzer READ analyzer WRITE setAnalyzer NOTIFY analyzerChanged)
@@ -30,6 +34,9 @@ class FirCurveItem : public QQuickPaintedItem {
     Q_PROPERTY(bool bypassed READ bypassed WRITE setBypassed NOTIFY curveChanged)
     Q_PROPERTY(bool showCrossover READ showCrossover WRITE setShowCrossover NOTIFY appearanceChanged)
     Q_PROPERTY(bool showRightChannel READ showRightChannel WRITE setShowRightChannel NOTIFY appearanceChanged)
+    Q_PROPERTY(bool showGridLines READ showGridLines WRITE setShowGridLines NOTIFY appearanceChanged)
+    Q_PROPERTY(bool transparentBackground READ transparentBackground WRITE setTransparentBackground NOTIFY appearanceChanged)
+    Q_PROPERTY(bool rtaActive READ rtaActive NOTIFY rtaActiveChanged)
     Q_PROPERTY(QColor accentColor READ accentColor WRITE setAccentColor NOTIFY appearanceChanged)
     Q_PROPERTY(QColor secondaryColor READ secondaryColor WRITE setSecondaryColor NOTIFY appearanceChanged)
     Q_PROPERTY(QColor gridColor READ gridColor WRITE setGridColor NOTIFY appearanceChanged)
@@ -85,6 +92,15 @@ public:
     bool showRightChannel() const { return m_showRightChannel; }
     void setShowRightChannel(bool v);
 
+    bool showGridLines() const { return m_showGridLines; }
+    void setShowGridLines(bool v);
+
+    bool transparentBackground() const { return m_transparentBackground; }
+    void setTransparentBackground(bool v);
+
+    bool rtaActive() const { return m_rtaActive; }
+    int paintCount() const { return m_paintCount; }
+
     QColor accentColor() const { return m_accentColor; }
     void setAccentColor(const QColor &c);
 
@@ -139,6 +155,7 @@ signals:
     void appearanceChanged();
     void hoverChanged();
     void kernelChanged();
+    void rtaActiveChanged();
 
 protected:
     void hoverMoveEvent(QHoverEvent *event) override;
@@ -169,6 +186,10 @@ private:
     bool m_bypassed = false;
     bool m_showCrossover = true;
     bool m_showRightChannel = true;
+    bool m_showGridLines = true;
+    bool m_transparentBackground = true;
+    bool m_rtaActive = false;
+    int m_paintCount = 0;
 
     QColor m_accentColor = QColor(QStringLiteral("#c96734"));
     QColor m_secondaryColor = QColor(QStringLiteral("#5eead4"));

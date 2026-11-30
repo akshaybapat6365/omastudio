@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -13,14 +14,19 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QtConcurrent/QtConcurrentRun>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <memory>
 
 namespace {
 
 constexpr int kMaxUndoHistory = 64;
 constexpr qint64 kUndoCoalesceMs = 500;
+constexpr int kLivePollIntervalMs = 4000;
 constexpr const char *kLegacyRt1316SrcVersion = "6B1D5DCE07931F20A0763FD";
 constexpr const char *kDefaultPhysicalSink =
     "alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Speaker__sink";
@@ -94,18 +100,38 @@ Backend::Backend(const Options &options, QObject *parent) : QObject(parent), m_o
 }
 
 Backend::~Backend() {
-    stopMonitorProcess();
-    if (m_profileSwitchProc && m_profileSwitchProc->state() != QProcess::NotRunning) {
-        m_profileSwitchProc->kill();
-        m_profileSwitchProc->waitForFinished(500);
-    }
-    if (m_pwCliProc && m_pwCliProc->state() != QProcess::NotRunning) {
-        m_pwCliProc->kill();
-        m_pwCliProc->waitForFinished(500);
-    }
+    m_pollTimer.stop();
+    m_portDebounce.stop();
+    m_volumeDebounce.stop();
+    m_appVolDebounce.stop();
+    stopMonitorProcess(/*blockingCleanup=*/true);
+
+    // Destructor-only bounded <=150 ms total cleanup of any in-flight child processes.
+    QElapsedTimer budget;
+    budget.start();
+    auto killBounded = [&budget](QProcess *proc) {
+        if (!proc || proc->state() == QProcess::NotRunning)
+            return;
+        proc->disconnect();
+        proc->kill();
+        const int rem = std::max(10, static_cast<int>(150 - budget.elapsed()));
+        proc->waitForFinished(rem);
+    };
+
+    killBounded(m_profileSwitchProc);
+    killBounded(m_pwCliProc);
+    killBounded(m_volSetProc);
+    killBounded(m_appVolProc);
+    for (const QPointer<QProcess> &p : m_activeProcs)
+        killBounded(p.data());
+    m_activeProcs.clear();
+
+    m_parsePool.waitForDone(150);
 }
 
 void Backend::init() {
+    m_parsePool.setMaxThreadCount(2);
+
     if (m_opt.configDir.isEmpty())
         m_opt.configDir = QDir::homePath() + QStringLiteral("/.config/omastudio");
     if (m_opt.stateDir.isEmpty()) {
@@ -126,12 +152,16 @@ void Backend::init() {
         m_opt.ipc4ModprobePath = QStringLiteral("/etc/modprobe.d/90-sof-ipc4-xps17.conf");
 
     m_portDebounce.setSingleShot(true);
-    m_portDebounce.setInterval(10);
+    m_portDebounce.setInterval(16);
     connect(&m_portDebounce, &QTimer::timeout, this, &Backend::flushPendingPorts);
 
     m_volumeDebounce.setSingleShot(true);
     m_volumeDebounce.setInterval(25);
     connect(&m_volumeDebounce, &QTimer::timeout, this, &Backend::flushPendingVolume);
+
+    m_appVolDebounce.setSingleShot(true);
+    m_appVolDebounce.setInterval(25);
+    connect(&m_appVolDebounce, &QTimer::timeout, this, &Backend::flushPendingAppVolumes);
 
     m_meterDecayTimer.setInterval(33);
     connect(&m_meterDecayTimer, &QTimer::timeout, this, [this] {
@@ -147,11 +177,16 @@ void Backend::init() {
     loadPresetsFromDisk();
     loadUiPreferences();
     refreshAll();
+    m_lastPollTimer.start();
 
     if (m_opt.enableLivePolling) {
-        m_pollTimer.setInterval(3000);
+        m_pollTimer.setInterval(kLivePollIntervalMs);
         connect(&m_pollTimer, &QTimer::timeout, this, [this] {
-            if (!m_busy && m_pendingPorts.isEmpty() && m_pendingVolume < 0) {
+            if (!m_windowActive)
+                return;
+            if (!m_busy && m_pendingPorts.isEmpty() && m_pendingVolume < 0 &&
+                m_pendingAppVolumes.isEmpty()) {
+                m_lastPollTimer.restart();
                 refreshVolume();
                 refreshAppStreams();
             }
@@ -161,6 +196,21 @@ void Backend::init() {
 
     if (m_opt.enableAutoMonitor)
         setMonitoringEnabled(true);
+}
+
+QString Backend::findExecutable(const QString &name) {
+    if (name.startsWith(QLatin1Char('/')))
+        return QFileInfo::exists(name) ? name : QString();
+    const QString localBin = QDir::homePath() + QStringLiteral("/.local/bin/") + name;
+    if (QFileInfo(localBin).isExecutable())
+        return localBin;
+    const QString found = QStandardPaths::findExecutable(name);
+    if (!found.isEmpty())
+        return found;
+    const QString usrBin = QStringLiteral("/usr/bin/") + name;
+    if (QFileInfo(usrBin).isExecutable())
+        return usrBin;
+    return {};
 }
 
 bool Backend::isValidProfileId(const QString &id) {
@@ -231,7 +281,6 @@ QString Backend::labelForProfile(const QString &id) {
 }
 
 Backend::DspState Backend::defaultsForProfile(const QString &id) {
-    // Matches deployed 92-xps17-studio.conf PipeWire defaults exactly.
     if (id == QLatin1String("studio-spatial"))
         return {1.0, 82.0, 1.0, 0.85, 0.78, 7.0, -0.8, true};
     if (id == QLatin1String("studio-ref"))
@@ -275,42 +324,88 @@ double Backend::speakerVolumeDb() const { return volumePercentToDb(m_speakerVolu
 QString Backend::resolveExecutable(const QString &name) const {
     if (m_opt.runner)
         return name;
-    if (name.startsWith(QLatin1Char('/')))
-        return QFileInfo::exists(name) ? name : QString();
-    const QString localBin = QDir::homePath() + QStringLiteral("/.local/bin/") + name;
-    if (QFileInfo(localBin).isExecutable())
-        return localBin;
-    const QString found = QStandardPaths::findExecutable(name);
-    if (!found.isEmpty())
-        return found;
-    const QString usrBin = QStringLiteral("/usr/bin/") + name;
-    if (QFileInfo(usrBin).isExecutable())
-        return usrBin;
-    return {};
+    return findExecutable(name);
 }
 
-Backend::CommandResult Backend::runCommand(const QString &program, const QStringList &args) const {
+// Synchronous execution is ONLY available when an explicit SyncRunner is injected
+// (headless `cli.cpp` or unit-test mocks). Live GUI paths ALWAYS use runAsyncCommand().
+Backend::CommandResult Backend::runCommandSync(const QString &program,
+                                               const QStringList &args) const {
     if (m_opt.runner)
         return m_opt.runner(program, args);
+    return {-1, {}, QStringLiteral("Synchronous runner not configured for %1").arg(program), false};
+}
+
+void Backend::trackAsyncProc(QProcess *proc) {
+    pruneAsyncProcs();
+    m_activeProcs.append(proc);
+}
+
+void Backend::pruneAsyncProcs() {
+    m_activeProcs.erase(
+        std::remove_if(m_activeProcs.begin(), m_activeProcs.end(),
+                       [](const QPointer<QProcess> &p) { return p.isNull(); }),
+        m_activeProcs.end());
+}
+
+void Backend::runAsyncCommand(const QString &program, const QStringList &args, int timeoutMs,
+                              std::function<void(CommandResult)> onDone) {
+    if (m_opt.runner) {
+        CommandResult res = m_opt.runner(program, args);
+        if (onDone)
+            onDone(std::move(res));
+        return;
+    }
 
     const QString exe = resolveExecutable(program);
     if (exe.isEmpty()) {
-        return {-1, {}, QStringLiteral("Executable not found: %1").arg(program), false};
+        if (onDone)
+            onDone({-1, {}, QStringLiteral("Executable not found: %1").arg(program), false});
+        return;
     }
 
-    QProcess proc;
-    proc.start(exe, args);
-    if (!proc.waitForStarted(2000)) {
-        return {-1, {}, QStringLiteral("Failed to start %1: %2").arg(program, proc.errorString()),
-                false};
-    }
-    if (!proc.waitForFinished(8000)) {
-        proc.kill();
-        proc.waitForFinished(500);
-        return {-1, {}, QStringLiteral("Timed out running %1").arg(program), true};
-    }
-    return {proc.exitCode(), QString::fromUtf8(proc.readAllStandardOutput()),
-            QString::fromUtf8(proc.readAllStandardError()), true};
+    auto *proc = new QProcess(this);
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    timer->setInterval(std::max(500, timeoutMs));
+    trackAsyncProc(proc);
+
+    auto delivered = std::make_shared<bool>(false);
+    auto cb = std::make_shared<std::function<void(CommandResult)>>(std::move(onDone));
+    QPointer<Backend> self(this);
+
+    auto finish = [self, proc, timer, delivered, cb](CommandResult res) {
+        if (*delivered)
+            return;
+        *delivered = true;
+        timer->stop();
+        proc->deleteLater();
+        if (self && *cb)
+            (*cb)(std::move(res));
+    };
+
+    connect(timer, &QTimer::timeout, proc, [proc, program, finish] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        finish({-1, {}, QStringLiteral("Timed out running %1").arg(program), true});
+    });
+
+    connect(proc, &QProcess::errorOccurred, proc, [proc, program, finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            finish({-1, {}, QStringLiteral("Failed to start %1: %2").arg(program, proc->errorString()),
+                    false});
+        }
+    });
+
+    connect(proc, &QProcess::finished, proc,
+            [proc, finish](int exitCode, QProcess::ExitStatus status) {
+                const int code = (status == QProcess::NormalExit) ? exitCode : -1;
+                finish({code, QString::fromUtf8(proc->readAllStandardOutput()),
+                        QString::fromUtf8(proc->readAllStandardError()), true});
+            });
+
+    timer->start();
+    proc->start(exe, args, QIODevice::ReadOnly);
 }
 
 void Backend::setError(const QString &msg) {
@@ -329,6 +424,25 @@ void Backend::setStatus(const QString &msg) {
     emit statusChanged();
 }
 
+void Backend::setWindowActive(bool active) {
+    if (m_windowActive == active)
+        return;
+    m_windowActive = active;
+    if (!m_opt.enableLivePolling)
+        return;
+    if (m_windowActive) {
+        if (!m_pollTimer.isActive())
+            m_pollTimer.start();
+        if (!m_lastPollTimer.isValid() || m_lastPollTimer.elapsed() >= kLivePollIntervalMs) {
+            m_lastPollTimer.restart();
+            refreshVolume();
+            refreshAppStreams();
+        }
+    } else {
+        m_pollTimer.stop();
+    }
+}
+
 void Backend::refreshAll() {
     refreshProfileAndPipeWire();
     refreshVolume();
@@ -342,17 +456,110 @@ void Backend::retranslate() {
     emit telemetryChanged();
 }
 
+Backend::ParsedPwDump Backend::parsePwDumpJson(const QByteArray &rawJson, const QString &sinkNode,
+                                               const DspState &fallbackDsp) {
+    ParsedPwDump out;
+    out.dsp = fallbackDsp;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(rawJson);
+    if (!doc.isArray())
+        return out;
+
+    for (const QJsonValue &val : doc.array()) {
+        const QJsonObject obj = val.toObject();
+        const QJsonObject info = obj.value(QStringLiteral("info")).toObject();
+        const QJsonObject props = info.value(QStringLiteral("props")).toObject();
+        if (props.value(QStringLiteral("node.name")).toString() != sinkNode)
+            continue;
+
+        out.nodeId = obj.value(QStringLiteral("id")).toInt(-1);
+        if (props.contains(QStringLiteral("resample.quality"))) {
+            const int q = props.value(QStringLiteral("resample.quality")).toInt(-1);
+            if (q > 0)
+                out.resampleQuality = q;
+        }
+
+        const QJsonArray propList =
+            info.value(QStringLiteral("params")).toObject().value(QStringLiteral("Props")).toArray();
+        for (const QJsonValue &pv : propList) {
+            const QJsonArray params = pv.toObject().value(QStringLiteral("params")).toArray();
+            for (int i = 0; i + 1 < params.size(); i += 2) {
+                const QString key = params.at(i).toString();
+                const double num =
+                    params.at(i + 1).toDouble(std::numeric_limits<double>::quiet_NaN());
+                if (!std::isfinite(num))
+                    continue;
+                if (key == QLatin1String("studio:Bass Depth")) {
+                    out.dsp.bassDepth = clampVal(num, 0.0, 1.5);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Physical Bass Hz")) {
+                    out.dsp.physicalBassHz = clampVal(num, 65.0, 180.0);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Warmth Body")) {
+                    out.dsp.warmthBody = clampVal(num, 0.0, 1.5);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Stage Depth")) {
+                    out.dsp.stageDepth = clampVal(num, 0.0, 1.5);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Spatial XTC")) {
+                    out.dsp.spatialXtc = clampVal(num, 0.0, 1.0);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Drive (dB)")) {
+                    out.dsp.driveDb = clampVal(num, 0.0, 12.0);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Ceiling (dBFS)")) {
+                    out.dsp.ceilingDbfs = clampVal(num, -9.0, -0.3);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:Excursion Guard")) {
+                    out.dsp.excursionGuard = (num >= 0.5);
+                    out.hasDsp = true;
+                } else if (key == QLatin1String("studio:latency") && num > 0.0) {
+                    out.latencyMs = std::round((num / 48.0) * 10.0) / 10.0;
+                }
+            }
+        }
+        break;
+    }
+    return out;
+}
+
 void Backend::refreshProfileAndPipeWire() {
+    if (m_pipeWireInFlight && !m_opt.runner)
+        return;
+
     QString profile = readTrimmedFile(m_opt.stateDir + QStringLiteral("/speaker-profile"));
     if (profile == QLatin1String("warm-full"))
         profile = QStringLiteral("warm");
 
     if (profile.isEmpty()) {
-        const CommandResult r = runCommand(QStringLiteral("speaker-profile"),
-                                           {QStringLiteral("current")});
-        if (r.started && r.exitCode == 0)
-            profile = r.stdoutText.trimmed();
+        if (m_opt.runner) {
+            const CommandResult r =
+                runCommandSync(QStringLiteral("speaker-profile"), {QStringLiteral("current")});
+            if (r.started && r.exitCode == 0)
+                profile = r.stdoutText.trimmed();
+            applyResolvedProfileAndQueryPipeWire(profile);
+            return;
+        }
+        m_pipeWireInFlight = true;
+        runAsyncCommand(QStringLiteral("speaker-profile"), {QStringLiteral("current")}, 2500,
+                        [this](CommandResult r) {
+                            QString resolved;
+                            if (r.started && r.exitCode == 0)
+                                resolved = r.stdoutText.trimmed();
+                            applyResolvedProfileAndQueryPipeWire(resolved);
+                        });
+        return;
     }
+
+    if (!m_opt.runner)
+        m_pipeWireInFlight = true;
+    applyResolvedProfileAndQueryPipeWire(profile);
+}
+
+void Backend::applyResolvedProfileAndQueryPipeWire(const QString &rawProfile) {
+    QString profile = rawProfile;
+    if (profile == QLatin1String("warm-full"))
+        profile = QStringLiteral("warm");
     if (!isValidProfileId(profile))
         profile = QStringLiteral("studio-deep");
 
@@ -362,153 +569,223 @@ void Backend::refreshProfileAndPipeWire() {
         m_lastStudioProfile = profile;
     if (profile != QLatin1String("off"))
         m_preBypassProfile = profile;
-
     if (profileUpdated)
         m_dsp = defaultsForProfile(profile);
 
-    int nextNodeId = -1;
-    if (isStudioProfileId(m_activeProfile)) {
-        const QString sinkNode = sinkNodeForProfile(m_activeProfile);
-        const CommandResult r = runCommand(QStringLiteral("pw-dump"), {sinkNode});
-        if (!r.started) {
-            setError(tr("PipeWire tool missing: %1").arg(r.stderrText));
-        } else if (r.exitCode == 0) {
-            const QJsonDocument doc = QJsonDocument::fromJson(r.stdoutText.toUtf8());
-            if (doc.isArray()) {
-                for (const QJsonValue &val : doc.array()) {
-                    const QJsonObject obj = val.toObject();
-                    const QJsonObject info = obj.value(QStringLiteral("info")).toObject();
-                    const QJsonObject props = info.value(QStringLiteral("props")).toObject();
-                    if (props.value(QStringLiteral("node.name")).toString() != sinkNode)
-                        continue;
-
-                    nextNodeId = obj.value(QStringLiteral("id")).toInt(-1);
-                    if (props.contains(QStringLiteral("resample.quality"))) {
-                        const int q = props.value(QStringLiteral("resample.quality")).toInt(14);
-                        if (q > 0 && q != m_resampleQuality) {
-                            m_resampleQuality = q;
-                            emit telemetryChanged();
-                        }
-                    }
-
-                    // Parse live LADSPA studio:* port parameters.
-                    const QJsonArray propList =
-                        info.value(QStringLiteral("params")).toObject().value(QStringLiteral("Props")).toArray();
-                    DspState liveDsp = m_dsp;
-                    bool gotLiveDsp = false;
-                    for (const QJsonValue &pv : propList) {
-                        const QJsonArray params =
-                            pv.toObject().value(QStringLiteral("params")).toArray();
-                        for (int i = 0; i + 1 < params.size(); i += 2) {
-                            const QString key = params.at(i).toString();
-                            const double num = params.at(i + 1).toDouble(std::numeric_limits<double>::quiet_NaN());
-                            if (!std::isfinite(num))
-                                continue;
-                            if (key == QLatin1String("studio:Bass Depth")) {
-                                liveDsp.bassDepth = clampVal(num, 0.0, 1.5);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Physical Bass Hz")) {
-                                liveDsp.physicalBassHz = clampVal(num, 65.0, 180.0);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Warmth Body")) {
-                                liveDsp.warmthBody = clampVal(num, 0.0, 1.5);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Stage Depth")) {
-                                liveDsp.stageDepth = clampVal(num, 0.0, 1.5);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Spatial XTC")) {
-                                liveDsp.spatialXtc = clampVal(num, 0.0, 1.0);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Drive (dB)")) {
-                                liveDsp.driveDb = clampVal(num, 0.0, 12.0);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Ceiling (dBFS)")) {
-                                liveDsp.ceilingDbfs = clampVal(num, -9.0, -0.3);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:Excursion Guard")) {
-                                liveDsp.excursionGuard = (num >= 0.5);
-                                gotLiveDsp = true;
-                            } else if (key == QLatin1String("studio:latency") && num > 0.0) {
-                                const double ms = std::round((num / 48.0) * 10.0) / 10.0;
-                                if (!qFuzzyCompare(ms, m_latencyMs)) {
-                                    m_latencyMs = ms;
-                                    emit telemetryChanged();
-                                }
-                            }
-                        }
-                    }
-
-                    if (gotLiveDsp && m_pendingPorts.isEmpty() && liveDsp != m_dsp) {
-                        m_dsp = liveDsp;
-                        emit dspChanged();
-                    }
-                    break;
-                }
-            }
-        }
+    if (!isStudioProfileId(m_activeProfile)) {
+        m_pipeWireInFlight = false;
+        ParsedPwDump empty;
+        empty.nodeId = -1;
+        applyParsedPipeWireNode(empty, profileUpdated);
+        return;
     }
 
-    const bool nodeUpdated = (nextNodeId != m_activeNodeId);
-    m_activeNodeId = nextNodeId;
+    const QString sinkNode = sinkNodeForProfile(m_activeProfile);
+    const DspState fallbackDsp = m_dsp;
+
+    if (m_opt.runner) {
+        const CommandResult r = runCommandSync(QStringLiteral("pw-dump"), {sinkNode});
+        if (!r.started) {
+            setError(tr("PipeWire tool missing: %1").arg(r.stderrText));
+            ParsedPwDump empty;
+            applyParsedPipeWireNode(empty, profileUpdated);
+        } else if (r.exitCode == 0) {
+            applyParsedPipeWireNode(parsePwDumpJson(r.stdoutText.toUtf8(), sinkNode, fallbackDsp),
+                                    profileUpdated);
+        } else {
+            ParsedPwDump empty;
+            applyParsedPipeWireNode(empty, profileUpdated);
+        }
+        return;
+    }
+
+    runAsyncCommand(
+        QStringLiteral("pw-dump"), {sinkNode}, 4000,
+        [this, sinkNode, fallbackDsp, profileUpdated](CommandResult r) {
+            if (!r.started) {
+                m_pipeWireInFlight = false;
+                setError(tr("PipeWire tool missing: %1").arg(r.stderrText));
+                ParsedPwDump empty;
+                applyParsedPipeWireNode(empty, profileUpdated);
+                return;
+            }
+            if (r.exitCode != 0) {
+                m_pipeWireInFlight = false;
+                ParsedPwDump empty;
+                applyParsedPipeWireNode(empty, profileUpdated);
+                return;
+            }
+
+            // Parse pw-dump JSON (can be >150 KB on large graphs) completely off the GUI thread!
+            QByteArray rawBytes = r.stdoutText.toUtf8();
+            auto *watcher = new QFutureWatcher<ParsedPwDump>(this);
+            QPointer<Backend> self(this);
+            connect(watcher, &QFutureWatcher<ParsedPwDump>::finished, this,
+                    [self, watcher, profileUpdated] {
+                        const ParsedPwDump parsed = watcher->result();
+                        watcher->deleteLater();
+                        if (!self)
+                            return;
+                        self->m_pipeWireInFlight = false;
+                        self->applyParsedPipeWireNode(parsed, profileUpdated);
+                        if (!self->m_pendingPorts.isEmpty() && self->m_activeNodeId >= 0)
+                            self->m_portDebounce.start();
+                    });
+            watcher->setFuture(QtConcurrent::run(&m_parsePool, [raw = std::move(rawBytes), sinkNode,
+                                                                fallbackDsp] {
+                return parsePwDumpJson(raw, sinkNode, fallbackDsp);
+            }));
+        });
+}
+
+void Backend::applyParsedPipeWireNode(const ParsedPwDump &parsed, bool profileUpdated) {
+    bool telChanged = false;
+    if (parsed.resampleQuality > 0 && parsed.resampleQuality != m_resampleQuality) {
+        m_resampleQuality = parsed.resampleQuality;
+        telChanged = true;
+    }
+    if (parsed.latencyMs > 0.0 && !qFuzzyCompare(parsed.latencyMs, m_latencyMs)) {
+        m_latencyMs = parsed.latencyMs;
+        telChanged = true;
+    }
+    if (telChanged)
+        emit telemetryChanged();
+
+    bool dspEmitted = false;
+    if (parsed.hasDsp && m_pendingPorts.isEmpty() && parsed.dsp != m_dsp) {
+        m_dsp = parsed.dsp;
+        emit dspChanged();
+        dspEmitted = true;
+    }
+
+    const bool nodeUpdated = (parsed.nodeId != m_activeNodeId);
+    m_activeNodeId = parsed.nodeId;
     if (profileUpdated || nodeUpdated) {
         emit profileChanged();
         if (m_monitorEnabled)
             startMonitorProcess();
     }
-    if (profileUpdated)
+    if (profileUpdated && !dspEmitted)
         emit dspChanged();
 }
 
 void Backend::refreshVolume() {
-    QString sink = m_physicalSink;
-    const CommandResult sinkRes = runCommand(QStringLiteral("omarchy-audio-output-sink"), {});
-    if (sinkRes.started && sinkRes.exitCode == 0 && !sinkRes.stdoutText.trimmed().isEmpty())
-        sink = sinkRes.stdoutText.trimmed();
-    if (sink.isEmpty())
-        sink = QString::fromLatin1(kDefaultPhysicalSink);
-    m_physicalSink = sink;
+    if (m_volumeInFlight && !m_opt.runner)
+        return;
 
-    int nextVol = m_speakerVolume;
-    bool nextMuted = m_speakerMuted;
-    bool updated = false;
-
-    const CommandResult volRes =
-        runCommand(QStringLiteral("pactl"), {QStringLiteral("get-sink-volume"), sink});
-    if (volRes.started && volRes.exitCode == 0) {
-        static const QRegularExpression pctRe(QStringLiteral(R"(/\s*(\d{1,3})%\s*/)"));
-        const auto m = pctRe.match(volRes.stdoutText);
-        if (m.hasMatch()) {
-            nextVol = std::clamp(m.captured(1).toInt(), 0, 100);
-            updated = true;
-        }
+    if (m_opt.runner) {
+        QString sink = m_physicalSink;
+        const CommandResult sinkRes = runCommandSync(QStringLiteral("omarchy-audio-output-sink"), {});
+        if (sinkRes.started && sinkRes.exitCode == 0 && !sinkRes.stdoutText.trimmed().isEmpty())
+            sink = sinkRes.stdoutText.trimmed();
+        if (sink.isEmpty())
+            sink = QString::fromLatin1(kDefaultPhysicalSink);
+        m_physicalSink = sink;
+        refreshVolumeForSink(sink);
+        return;
     }
 
-    const CommandResult muteRes =
-        runCommand(QStringLiteral("pactl"), {QStringLiteral("get-sink-mute"), sink});
-    if (muteRes.started && muteRes.exitCode == 0) {
-        nextMuted = muteRes.stdoutText.contains(QLatin1String("yes"), Qt::CaseInsensitive);
-        updated = true;
-    }
-
-    if (updated && (nextVol != m_speakerVolume || nextMuted != m_speakerMuted)) {
-        m_speakerVolume = nextVol;
-        m_speakerMuted = nextMuted;
-        emit volumeChanged();
-    }
+    m_volumeInFlight = true;
+    runAsyncCommand(QStringLiteral("omarchy-audio-output-sink"), {}, 2000, [this](CommandResult sinkRes) {
+        QString sink = m_physicalSink;
+        if (sinkRes.started && sinkRes.exitCode == 0 && !sinkRes.stdoutText.trimmed().isEmpty())
+            sink = sinkRes.stdoutText.trimmed();
+        if (sink.isEmpty())
+            sink = QString::fromLatin1(kDefaultPhysicalSink);
+        m_physicalSink = sink;
+        refreshVolumeForSink(sink);
+    });
 }
 
-void Backend::refreshAppStreams() {
-    const CommandResult res = runCommand(
-        QStringLiteral("pactl"),
-        {QStringLiteral("--format=json"), QStringLiteral("list"), QStringLiteral("sink-inputs")});
-    if (!res.started || res.exitCode != 0)
-        return;
+void Backend::refreshVolumeForSink(const QString &sink) {
+    if (m_opt.runner) {
+        int nextVol = m_speakerVolume;
+        bool nextMuted = m_speakerMuted;
+        bool updated = false;
 
-    const QJsonDocument doc = QJsonDocument::fromJson(res.stdoutText.toUtf8());
-    if (!doc.isArray())
+        const CommandResult volRes =
+            runCommandSync(QStringLiteral("pactl"), {QStringLiteral("get-sink-volume"), sink});
+        if (volRes.started && volRes.exitCode == 0) {
+            static const QRegularExpression pctRe(QStringLiteral(R"(/\s*(\d{1,3})%\s*/)"));
+            const auto m = pctRe.match(volRes.stdoutText);
+            if (m.hasMatch()) {
+                nextVol = std::clamp(m.captured(1).toInt(), 0, 100);
+                updated = true;
+            }
+        }
+        const CommandResult muteRes =
+            runCommandSync(QStringLiteral("pactl"), {QStringLiteral("get-sink-mute"), sink});
+        if (muteRes.started && muteRes.exitCode == 0) {
+            nextMuted = muteRes.stdoutText.contains(QLatin1String("yes"), Qt::CaseInsensitive);
+            updated = true;
+        }
+        if (updated && (nextVol != m_speakerVolume || nextMuted != m_speakerMuted)) {
+            m_speakerVolume = nextVol;
+            m_speakerMuted = nextMuted;
+            emit volumeChanged();
+        }
         return;
+    }
 
+    struct VolBatch {
+        int remaining = 2;
+        int nextVol = 0;
+        bool nextMuted = false;
+        bool gotVol = false;
+        bool gotMute = false;
+    };
+    auto batch = std::make_shared<VolBatch>();
+    batch->nextVol = m_speakerVolume;
+    batch->nextMuted = m_speakerMuted;
+
+    auto finishOne = [this, batch]() {
+        if (--batch->remaining > 0)
+            return;
+        m_volumeInFlight = false;
+        if (m_pendingVolume >= 0)
+            return; // User actively dragging volume slider — do not snap back!
+        const bool volChanged = batch->gotVol && (batch->nextVol != m_speakerVolume);
+        const bool muteChanged = batch->gotMute && (batch->nextMuted != m_speakerMuted);
+        if (volChanged || muteChanged) {
+            if (batch->gotVol)
+                m_speakerVolume = batch->nextVol;
+            if (batch->gotMute)
+                m_speakerMuted = batch->nextMuted;
+            emit volumeChanged();
+        }
+    };
+
+    runAsyncCommand(QStringLiteral("pactl"), {QStringLiteral("get-sink-volume"), sink}, 2500,
+                    [batch, finishOne](CommandResult volRes) {
+                        if (volRes.started && volRes.exitCode == 0) {
+                            static const QRegularExpression pctRe(
+                                QStringLiteral(R"(/\s*(\d{1,3})%\s*/)"));
+                            const auto m = pctRe.match(volRes.stdoutText);
+                            if (m.hasMatch()) {
+                                batch->nextVol = std::clamp(m.captured(1).toInt(), 0, 100);
+                                batch->gotVol = true;
+                            }
+                        }
+                        finishOne();
+                    });
+
+    runAsyncCommand(QStringLiteral("pactl"), {QStringLiteral("get-sink-mute"), sink}, 2500,
+                    [batch, finishOne](CommandResult muteRes) {
+                        if (muteRes.started && muteRes.exitCode == 0) {
+                            batch->nextMuted =
+                                muteRes.stdoutText.contains(QLatin1String("yes"), Qt::CaseInsensitive);
+                            batch->gotMute = true;
+                        }
+                        finishOne();
+                    });
+}
+
+QVariantList Backend::parseSinkInputsJson(const QByteArray &rawJson) {
     QVariantList nextList;
+    const QJsonDocument doc = QJsonDocument::fromJson(rawJson);
+    if (!doc.isArray())
+        return nextList;
+
     for (const QJsonValue &v : doc.array()) {
         const QJsonObject item = v.toObject();
         const QJsonObject props = item.value(QStringLiteral("properties")).toObject();
@@ -564,33 +841,148 @@ void Backend::refreshAppStreams() {
         row.insert(QStringLiteral("muted"), muted);
         nextList.append(row);
     }
+    return nextList;
+}
 
-    if (nextList != m_appStreams) {
-        m_appStreams = nextList;
-        emit appStreamsChanged();
+void Backend::refreshAppStreams() {
+    if (m_appStreamsInFlight && !m_opt.runner)
+        return;
+
+    const QStringList args = {QStringLiteral("--format=json"), QStringLiteral("list"),
+                              QStringLiteral("sink-inputs")};
+    if (m_opt.runner) {
+        const CommandResult res = runCommandSync(QStringLiteral("pactl"), args);
+        if (!res.started || res.exitCode != 0)
+            return;
+        const QVariantList nextList = parseSinkInputsJson(res.stdoutText.toUtf8());
+        if (nextList != m_appStreams) {
+            m_appStreams = nextList;
+            emit appStreamsChanged();
+        }
+        return;
     }
+
+    m_appStreamsInFlight = true;
+    runAsyncCommand(QStringLiteral("pactl"), args, 3000, [this](CommandResult res) {
+        if (!res.started || res.exitCode != 0) {
+            m_appStreamsInFlight = false;
+            return;
+        }
+        QByteArray rawBytes = res.stdoutText.toUtf8();
+        auto *watcher = new QFutureWatcher<QVariantList>(this);
+        QPointer<Backend> self(this);
+        connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [self, watcher] {
+            const QVariantList nextList = watcher->result();
+            watcher->deleteLater();
+            if (!self)
+                return;
+            self->m_appStreamsInFlight = false;
+            if (self->m_pendingAppVolumes.isEmpty() && nextList != self->m_appStreams) {
+                self->m_appStreams = nextList;
+                emit self->appStreamsChanged();
+            }
+        });
+        watcher->setFuture(
+            QtConcurrent::run(&m_parsePool, [raw = std::move(rawBytes)] { return parseSinkInputsJson(raw); }));
+    });
 }
 
 void Backend::refreshHardwareTelemetry() {
-    // 1. Live RT1316 amplifier driver version vs DKMS installed module.
+    if (m_telemetryInFlight && !m_opt.runner)
+        return;
+
     const QString liveSrcVer = readTrimmedFile(m_opt.sysfsModuleDir + QStringLiteral("/srcversion"));
+
+    if (m_opt.runner) {
+        const CommandResult dkmsRes = runCommandSync(QStringLiteral("dkms"), {QStringLiteral("status")});
+        const CommandResult modRes =
+            runCommandSync(QStringLiteral("modinfo"),
+                           {QStringLiteral("-F"), QStringLiteral("srcversion"),
+                            QStringLiteral("snd-soc-rt1316-sdw")});
+        const CommandResult swRes = runCommandSync(
+            QStringLiteral("amixer"),
+            {QStringLiteral("-c"), QStringLiteral("sofsoundwire"), QStringLiteral("cget"),
+             QStringLiteral("name=rt1316-1 BQ Crossover Switch")});
+        const CommandResult prRes = runCommandSync(
+            QStringLiteral("amixer"),
+            {QStringLiteral("-c"), QStringLiteral("sofsoundwire"), QStringLiteral("cget"),
+             QStringLiteral("name=rt1316-1 BQ Crossover Profile")});
+        applyHardwareTelemetryResults(liveSrcVer, dkmsRes.stdoutText,
+                                      dkmsRes.started && dkmsRes.exitCode == 0, modRes.stdoutText,
+                                      modRes.started && modRes.exitCode == 0, swRes.stdoutText,
+                                      swRes.started && swRes.exitCode == 0, prRes.stdoutText,
+                                      prRes.started && prRes.exitCode == 0);
+        return;
+    }
+
+    // Update fast file-based telemetry immediately while slow subprocesses run in parallel!
+    applyHardwareTelemetryResults(liveSrcVer, {}, false, {}, false, {}, false, {}, false);
+
+    m_telemetryInFlight = true;
+    struct HwBatch {
+        int remaining = 4;
+        QString dkmsOut, modOut, swOut, prOut;
+        bool dkmsOk = false, modOk = false, swOk = false, prOk = false;
+    };
+    auto batch = std::make_shared<HwBatch>();
+
+    auto doneOne = [this, batch, liveSrcVer]() {
+        if (--batch->remaining > 0)
+            return;
+        m_telemetryInFlight = false;
+        applyHardwareTelemetryResults(liveSrcVer, batch->dkmsOut, batch->dkmsOk, batch->modOut,
+                                      batch->modOk, batch->swOut, batch->swOk, batch->prOut,
+                                      batch->prOk);
+    };
+
+    runAsyncCommand(QStringLiteral("dkms"), {QStringLiteral("status")}, 4000,
+                    [batch, doneOne](CommandResult r) {
+                        batch->dkmsOk = r.started && r.exitCode == 0;
+                        batch->dkmsOut = r.stdoutText;
+                        doneOne();
+                    });
+
+    runAsyncCommand(QStringLiteral("modinfo"),
+                    {QStringLiteral("-F"), QStringLiteral("srcversion"),
+                     QStringLiteral("snd-soc-rt1316-sdw")},
+                    2500, [batch, doneOne](CommandResult r) {
+                        batch->modOk = r.started && r.exitCode == 0;
+                        batch->modOut = r.stdoutText;
+                        doneOne();
+                    });
+
+    runAsyncCommand(QStringLiteral("amixer"),
+                    {QStringLiteral("-c"), QStringLiteral("sofsoundwire"), QStringLiteral("cget"),
+                     QStringLiteral("name=rt1316-1 BQ Crossover Switch")},
+                    2500, [batch, doneOne](CommandResult r) {
+                        batch->swOk = r.started && r.exitCode == 0;
+                        batch->swOut = r.stdoutText;
+                        doneOne();
+                    });
+
+    runAsyncCommand(QStringLiteral("amixer"),
+                    {QStringLiteral("-c"), QStringLiteral("sofsoundwire"), QStringLiteral("cget"),
+                     QStringLiteral("name=rt1316-1 BQ Crossover Profile")},
+                    2500, [batch, doneOne](CommandResult r) {
+                        batch->prOk = r.started && r.exitCode == 0;
+                        batch->prOut = r.stdoutText;
+                        doneOne();
+                    });
+}
+
+void Backend::applyHardwareTelemetryResults(const QString &liveSrcVer, const QString &dkmsOut,
+                                            bool dkmsOk, const QString &modOut, bool modOk,
+                                            const QString &swOut, bool swOk, const QString &prOut,
+                                            bool prOk) {
     QString dkmsVer;
-    const CommandResult dkmsRes = runCommand(QStringLiteral("dkms"), {QStringLiteral("status")});
-    if (dkmsRes.started && dkmsRes.exitCode == 0) {
+    if (dkmsOk) {
         static const QRegularExpression dkmsRe(
             QStringLiteral(R"(snd-soc-rt1316-sdw[/,\s]+([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?))"));
-        const auto m = dkmsRe.match(dkmsRes.stdoutText);
+        const auto m = dkmsRe.match(dkmsOut);
         if (m.hasMatch())
             dkmsVer = m.captured(1);
     }
-
-    QString modinfoSrcVer;
-    const CommandResult modRes =
-        runCommand(QStringLiteral("modinfo"),
-                   {QStringLiteral("-F"), QStringLiteral("srcversion"),
-                    QStringLiteral("snd-soc-rt1316-sdw")});
-    if (modRes.started && modRes.exitCode == 0)
-        modinfoSrcVer = modRes.stdoutText.trimmed();
+    const QString modinfoSrcVer = modOk ? modOut.trimmed() : QString();
 
     QString nextDriver = QStringLiteral("RT1316");
     if (!liveSrcVer.isEmpty()) {
@@ -609,22 +1001,12 @@ void Backend::refreshHardwareTelemetry() {
         nextDriver = tr("RT1316 %1 (staged)").arg(dkmsVer);
     }
 
-    // 2. Live ALSA hardware crossover switch & profile via amixer.
     QString nextCrossover = QStringLiteral("LR4 2.3 kHz");
-    const CommandResult swRes = runCommand(
-        QStringLiteral("amixer"),
-        {QStringLiteral("-c"), QStringLiteral("sofsoundwire"), QStringLiteral("cget"),
-         QStringLiteral("name=rt1316-1 BQ Crossover Switch")});
-    const CommandResult prRes = runCommand(
-        QStringLiteral("amixer"),
-        {QStringLiteral("-c"), QStringLiteral("sofsoundwire"), QStringLiteral("cget"),
-         QStringLiteral("name=rt1316-1 BQ Crossover Profile")});
-
     bool xoverOn = false;
     bool haveSwitch = false;
-    if (swRes.started && swRes.exitCode == 0) {
+    if (swOk) {
         static const QRegularExpression valRe(QStringLiteral(R"(:\s*values=([^\r\n]+))"));
-        const auto m = valRe.match(swRes.stdoutText);
+        const auto m = valRe.match(swOut);
         if (m.hasMatch()) {
             haveSwitch = true;
             xoverOn = m.captured(1).trimmed().compare(QLatin1String("on"), Qt::CaseInsensitive) == 0;
@@ -632,44 +1014,39 @@ void Backend::refreshHardwareTelemetry() {
     }
 
     QString profileLabel;
-    if (prRes.started && prRes.exitCode == 0) {
+    if (prOk) {
         QHash<int, QString> items;
         static const QRegularExpression itemRe(QStringLiteral(R"(Item #(\d+)\s+'([^']+)')"));
-        auto it = itemRe.globalMatch(prRes.stdoutText);
+        auto it = itemRe.globalMatch(prOut);
         while (it.hasNext()) {
             const auto m = it.next();
             items.insert(m.captured(1).toInt(), m.captured(2));
         }
         static const QRegularExpression valRe(QStringLiteral(R"(:\s*values=(\d+))"));
-        const auto vm = valRe.match(prRes.stdoutText);
+        const auto vm = valRe.match(prOut);
         if (vm.hasMatch())
             profileLabel = items.value(vm.captured(1).toInt());
     }
 
     if (haveSwitch) {
-        if (!xoverOn) {
+        if (!xoverOn)
             nextCrossover = tr("Bypassed");
-        } else if (!profileLabel.isEmpty()) {
+        else if (!profileLabel.isEmpty())
             nextCrossover = tr("On · %1").arg(profileLabel);
-        } else {
+        else
             nextCrossover = tr("On");
-        }
     }
 
-    // 3. Intel SOF IPC4 firmware status (live sysfs vs staged modprobe config).
     const QString ipcLive = readTrimmedFile(m_opt.sofIpcTypePath);
     const QString ipcConf = readTrimmedFile(m_opt.ipc4ModprobePath);
     QString nextIpc4 = QStringLiteral("IPC3");
-    if (ipcLive == QLatin1String("1")) {
+    if (ipcLive == QLatin1String("1"))
         nextIpc4 = tr("Active · 20 Hz Fence");
-    } else if (ipcConf.contains(QLatin1String("ipc_type=1"))) {
+    else if (ipcConf.contains(QLatin1String("ipc_type=1")))
         nextIpc4 = tr("Staged for next reboot");
-    }
 
-    // 4. Optional live V/I coil temperature telemetry from p4_deadman_bridge.py JSON snapshot.
-    QString nextCoil = (ipcLive == QLatin1String("1"))
-                           ? tr("IPC4 V/I Ready")
-                           : tr("Klippel Model · IPC4 staged");
+    QString nextCoil = (ipcLive == QLatin1String("1")) ? tr("IPC4 V/I Ready")
+                                                       : tr("Klippel Model · IPC4 staged");
     int nextXruns = m_xrunCount;
     const QString telPath = m_opt.runtimeDir + QStringLiteral("/xps17-amp-telemetry.json");
     QFile telFile(telPath);
@@ -678,8 +1055,7 @@ void Backend::refreshHardwareTelemetry() {
         if (obj.contains(QStringLiteral("max_coil_temp_c"))) {
             const double tc = obj.value(QStringLiteral("max_coil_temp_c")).toDouble();
             nextCoil = QStringLiteral("%1 °C · %2")
-                           .arg(QString::number(tc, 'f', 1),
-                                tc < 65.0 ? tr("Safe") : tr("Warm"));
+                           .arg(QString::number(tc, 'f', 1), tc < 65.0 ? tr("Safe") : tr("Warm"));
         } else if (obj.value(QStringLiteral("t_vc")).isArray()) {
             double maxT = 0.0;
             for (const QJsonValue &tv : obj.value(QStringLiteral("t_vc")).toArray())
@@ -726,44 +1102,52 @@ void Backend::switchProfile(const QString &id) {
         return;
     }
 
-    if (m_profileSwitchProc && m_profileSwitchProc->state() != QProcess::NotRunning) {
-        m_profileSwitchProc->kill();
-        m_profileSwitchProc->waitForFinished(300);
+    // Non-blocking cancellation of any previous in-flight profile switch (zero waitForFinished!).
+    if (m_profileSwitchProc) {
+        QProcess *old = m_profileSwitchProc;
+        m_profileSwitchProc = nullptr;
+        old->disconnect(this);
+        if (old->state() != QProcess::NotRunning) {
+            connect(old, &QProcess::finished, old, &QObject::deleteLater);
+            old->kill();
+        } else {
+            old->deleteLater();
+        }
     }
 
-    if (!m_profileSwitchProc) {
-        m_profileSwitchProc = new QProcess(this);
-        connect(m_profileSwitchProc, &QProcess::finished, this,
-                [this](int exitCode, QProcess::ExitStatus status) {
-                    const QString target =
-                        m_profileSwitchProc->property("targetProfile").toString();
-                    m_busy = false;
-                    emit busyChanged();
-                    if (status != QProcess::NormalExit || exitCode != 0) {
-                        const QString err =
-                            QString::fromUtf8(m_profileSwitchProc->readAllStandardError()).trimmed();
-                        setError(err.isEmpty() ? tr("Failed to switch profile to %1").arg(target)
-                                               : err);
-                    } else {
-                        clearErrorBanner();
-                        m_activeProfile = target;
-                        if (isStudioProfileId(target))
-                            m_lastStudioProfile = target;
-                        if (target != QLatin1String("off"))
-                            m_preBypassProfile = target;
-                        m_dsp = defaultsForProfile(target);
-                        emit profileChanged();
-                        emit dspChanged();
-                        setStatus(tr("Active: %1").arg(labelForProfile(target)));
-                        refreshProfileAndPipeWire();
-                    }
-                });
-    }
+    auto *proc = new QProcess(this);
+    m_profileSwitchProc = proc;
+    proc->setProperty("targetProfile", id);
+    connect(proc, &QProcess::finished, this,
+            [this, proc](int exitCode, QProcess::ExitStatus status) {
+                const QString target = proc->property("targetProfile").toString();
+                if (m_profileSwitchProc == proc)
+                    m_profileSwitchProc = nullptr;
+                const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                proc->deleteLater();
+
+                m_busy = false;
+                emit busyChanged();
+                if (status != QProcess::NormalExit || exitCode != 0) {
+                    setError(err.isEmpty() ? tr("Failed to switch profile to %1").arg(target) : err);
+                } else {
+                    clearErrorBanner();
+                    m_activeProfile = target;
+                    if (isStudioProfileId(target))
+                        m_lastStudioProfile = target;
+                    if (target != QLatin1String("off"))
+                        m_preBypassProfile = target;
+                    m_dsp = defaultsForProfile(target);
+                    emit profileChanged();
+                    emit dspChanged();
+                    setStatus(tr("Active: %1").arg(labelForProfile(target)));
+                    refreshProfileAndPipeWire();
+                }
+            });
 
     m_busy = true;
     emit busyChanged();
-    m_profileSwitchProc->setProperty("targetProfile", id);
-    m_profileSwitchProc->start(exe, {id});
+    proc->start(exe, {id});
 }
 
 bool Backend::switchProfileSync(const QString &id, QString *errorOut) {
@@ -772,7 +1156,7 @@ bool Backend::switchProfileSync(const QString &id, QString *errorOut) {
             *errorOut = QStringLiteral("Unknown profile: %1").arg(id);
         return false;
     }
-    const CommandResult res = runCommand(QStringLiteral("speaker-profile"), {id});
+    const CommandResult res = runCommandSync(QStringLiteral("speaker-profile"), {id});
     if (!res.started || res.exitCode != 0) {
         const QString err =
             res.stderrText.trimmed().isEmpty()
@@ -817,18 +1201,17 @@ void Backend::setSpeakerVolume(int pct) {
     m_pendingVolume = clamped;
     emit volumeChanged();
 
-    if (m_opt.runner) {
+    if (m_opt.runner)
         flushPendingVolume();
-    } else {
+    else
         m_volumeDebounce.start();
-    }
 }
 
 bool Backend::setSpeakerVolumeSync(int pct, QString *errorOut) {
     const int clamped = std::clamp(pct, 0, 100);
     const QString sink =
         m_physicalSink.isEmpty() ? QString::fromLatin1(kDefaultPhysicalSink) : m_physicalSink;
-    const CommandResult res = runCommand(
+    const CommandResult res = runCommandSync(
         QStringLiteral("pactl"),
         {QStringLiteral("set-sink-volume"), sink, QStringLiteral("%1%").arg(clamped)});
     if (!res.started || res.exitCode != 0) {
@@ -849,21 +1232,36 @@ void Backend::flushPendingVolume() {
     if (m_pendingVolume < 0)
         return;
     const int target = m_pendingVolume;
-    m_pendingVolume = -1;
     const QString sink =
         m_physicalSink.isEmpty() ? QString::fromLatin1(kDefaultPhysicalSink) : m_physicalSink;
+
     if (m_opt.runner) {
-        runCommand(QStringLiteral("pactl"),
-                   {QStringLiteral("set-sink-volume"), sink, QStringLiteral("%1%").arg(target)});
+        m_pendingVolume = -1;
+        runCommandSync(QStringLiteral("pactl"),
+                       {QStringLiteral("set-sink-volume"), sink, QStringLiteral("%1%").arg(target)});
         return;
     }
+
     const QString exe = resolveExecutable(QStringLiteral("pactl"));
     if (exe.isEmpty()) {
+        m_pendingVolume = -1;
         setError(tr("pactl command not found"));
         return;
     }
-    QProcess::startDetached(
-        exe, {QStringLiteral("set-sink-volume"), sink, QStringLiteral("%1%").arg(target)});
+
+    if (!m_volSetProc) {
+        m_volSetProc = new QProcess(this);
+        connect(m_volSetProc, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+            if (m_pendingVolume >= 0)
+                m_volumeDebounce.start();
+        });
+    }
+    if (m_volSetProc->state() != QProcess::NotRunning)
+        return; // Coalesced: latest m_pendingVolume flushes automatically on finish!
+
+    m_pendingVolume = -1;
+    m_volSetProc->start(exe,
+                        {QStringLiteral("set-sink-volume"), sink, QStringLiteral("%1%").arg(target)});
 }
 
 void Backend::toggleSpeakerMute() {
@@ -875,15 +1273,10 @@ void Backend::toggleSpeakerMute() {
         m_physicalSink.isEmpty() ? QString::fromLatin1(kDefaultPhysicalSink) : m_physicalSink;
     const QString val = nextMuted ? QStringLiteral("1") : QStringLiteral("0");
     if (m_opt.runner) {
-        runCommand(QStringLiteral("pactl"), {QStringLiteral("set-sink-mute"), sink, val});
+        runCommandSync(QStringLiteral("pactl"), {QStringLiteral("set-sink-mute"), sink, val});
         return;
     }
-    const QString exe = resolveExecutable(QStringLiteral("pactl"));
-    if (exe.isEmpty()) {
-        setError(tr("pactl command not found"));
-        return;
-    }
-    QProcess::startDetached(exe, {QStringLiteral("set-sink-mute"), sink, val});
+    runAsyncCommand(QStringLiteral("pactl"), {QStringLiteral("set-sink-mute"), sink, val}, 2000, {});
 }
 
 bool Backend::setSpeakerMuteSync(bool muted, QString *errorOut) {
@@ -891,7 +1284,7 @@ bool Backend::setSpeakerMuteSync(bool muted, QString *errorOut) {
         m_physicalSink.isEmpty() ? QString::fromLatin1(kDefaultPhysicalSink) : m_physicalSink;
     const QString val = muted ? QStringLiteral("1") : QStringLiteral("0");
     const CommandResult res =
-        runCommand(QStringLiteral("pactl"), {QStringLiteral("set-sink-mute"), sink, val});
+        runCommandSync(QStringLiteral("pactl"), {QStringLiteral("set-sink-mute"), sink, val});
     if (!res.started || res.exitCode != 0) {
         if (errorOut)
             *errorOut = res.stderrText.trimmed().isEmpty()
@@ -1066,11 +1459,10 @@ bool Backend::setParameter(const QString &key, double value, bool syncApply, QSt
 
 void Backend::queuePortUpdate(const QString &portName, double value) {
     m_pendingPorts.insert(portName, value);
-    if (m_opt.runner) {
+    if (m_opt.runner)
         flushPendingPorts();
-    } else {
+    else
         m_portDebounce.start();
-    }
 }
 
 void Backend::flushPendingPorts() {
@@ -1082,23 +1474,26 @@ void Backend::flushPendingPorts() {
         return;
     }
 
-    if (m_activeNodeId < 0)
-        refreshProfileAndPipeWire();
     if (m_activeNodeId < 0) {
-        m_pendingPorts.clear();
-        setError(tr("Studio DSP PipeWire node is not running"));
-        return;
+        // Trigger non-blocking async PipeWire node discovery; completion re-triggers flush!
+        refreshProfileAndPipeWire();
+        if (m_activeNodeId < 0) {
+            if (m_opt.runner) {
+                m_pendingPorts.clear();
+                setError(tr("Studio DSP PipeWire node is not running"));
+            }
+            return;
+        }
     }
 
-    const QHash<QString, double> batch = m_pendingPorts;
-    m_pendingPorts.clear();
-
-    const QString payload = formatPwCliProps(batch);
-    const QStringList args = {QStringLiteral("set-param"), QString::number(m_activeNodeId),
-                              QStringLiteral("Props"), payload};
-
     if (m_opt.runner) {
-        const CommandResult res = runCommand(QStringLiteral("pw-cli"), args);
+        const QHash<QString, double> batch = m_pendingPorts;
+        m_pendingPorts.clear();
+        const QString payload = formatPwCliProps(batch);
+        const CommandResult res =
+            runCommandSync(QStringLiteral("pw-cli"),
+                           {QStringLiteral("set-param"), QString::number(m_activeNodeId),
+                            QStringLiteral("Props"), payload});
         if (!res.started || res.exitCode != 0)
             setError(res.stderrText.trimmed().isEmpty() ? tr("Failed to update PipeWire DSP parameter")
                                                         : res.stderrText.trimmed());
@@ -1107,6 +1502,7 @@ void Backend::flushPendingPorts() {
 
     const QString exe = resolveExecutable(QStringLiteral("pw-cli"));
     if (exe.isEmpty()) {
+        m_pendingPorts.clear();
         setError(tr("pw-cli command not found"));
         return;
     }
@@ -1126,15 +1522,15 @@ void Backend::flushPendingPorts() {
                 });
     }
 
-    if (m_pwCliProc->state() != QProcess::NotRunning) {
-        // Re-queue into pending map; finished handler flushes immediately.
-        for (auto it = batch.constBegin(); it != batch.constEnd(); ++it)
-            if (!m_pendingPorts.contains(it.key()))
-                m_pendingPorts.insert(it.key(), it.value());
+    // Coalesce while previous async pw-cli is still in flight (zero spawn storms!).
+    if (m_pwCliProc->state() != QProcess::NotRunning)
         return;
-    }
 
-    m_pwCliProc->start(exe, args);
+    const QHash<QString, double> batch = m_pendingPorts;
+    m_pendingPorts.clear();
+    const QString payload = formatPwCliProps(batch);
+    m_pwCliProc->start(exe, {QStringLiteral("set-param"), QString::number(m_activeNodeId),
+                             QStringLiteral("Props"), payload});
 }
 
 bool Backend::applyPortsSync(const QHash<QString, double> &ports, QString *errorOut) {
@@ -1154,9 +1550,9 @@ bool Backend::applyPortsSync(const QHash<QString, double> &ports, QString *error
 
     const QString payload = formatPwCliProps(ports);
     const CommandResult res =
-        runCommand(QStringLiteral("pw-cli"),
-                   {QStringLiteral("set-param"), QString::number(m_activeNodeId),
-                    QStringLiteral("Props"), payload});
+        runCommandSync(QStringLiteral("pw-cli"),
+                       {QStringLiteral("set-param"), QString::number(m_activeNodeId),
+                        QStringLiteral("Props"), payload});
     if (!res.started || res.exitCode != 0) {
         if (errorOut)
             *errorOut = res.stderrText.trimmed().isEmpty()
@@ -1337,15 +1733,41 @@ void Backend::setAppVolume(int index, int pct) {
         }
     }
 
-    const QStringList args = {QStringLiteral("set-sink-input-volume"), QString::number(index),
-                              QStringLiteral("%1%").arg(clamped)};
     if (m_opt.runner) {
-        runCommand(QStringLiteral("pactl"), args);
+        runCommandSync(QStringLiteral("pactl"),
+                       {QStringLiteral("set-sink-input-volume"), QString::number(index),
+                        QStringLiteral("%1%").arg(clamped)});
         return;
     }
+
+    m_pendingAppVolumes.insert(index, clamped);
+    m_appVolDebounce.start();
+}
+
+void Backend::flushPendingAppVolumes() {
+    if (m_pendingAppVolumes.isEmpty())
+        return;
     const QString exe = resolveExecutable(QStringLiteral("pactl"));
-    if (!exe.isEmpty())
-        QProcess::startDetached(exe, args);
+    if (exe.isEmpty()) {
+        m_pendingAppVolumes.clear();
+        return;
+    }
+    if (!m_appVolProc) {
+        m_appVolProc = new QProcess(this);
+        connect(m_appVolProc, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+            if (!m_pendingAppVolumes.isEmpty())
+                m_appVolDebounce.start();
+        });
+    }
+    if (m_appVolProc->state() != QProcess::NotRunning)
+        return;
+
+    auto it = m_pendingAppVolumes.begin();
+    const int idx = it.key();
+    const int pct = it.value();
+    m_pendingAppVolumes.erase(it);
+    m_appVolProc->start(exe, {QStringLiteral("set-sink-input-volume"), QString::number(idx),
+                              QStringLiteral("%1%").arg(pct)});
 }
 
 void Backend::toggleAppMute(int index) {
@@ -1364,12 +1786,10 @@ void Backend::toggleAppMute(int index) {
     const QStringList args = {QStringLiteral("set-sink-input-mute"), QString::number(index),
                               nextMuted ? QStringLiteral("1") : QStringLiteral("0")};
     if (m_opt.runner) {
-        runCommand(QStringLiteral("pactl"), args);
+        runCommandSync(QStringLiteral("pactl"), args);
         return;
     }
-    const QString exe = resolveExecutable(QStringLiteral("pactl"));
-    if (!exe.isEmpty())
-        QProcess::startDetached(exe, args);
+    runAsyncCommand(QStringLiteral("pactl"), args, 2000, {});
 }
 
 void Backend::setPreviewLevels(double left, double right) {
@@ -1422,19 +1842,30 @@ void Backend::startMonitorProcess() {
     m_meterDecayTimer.start();
 }
 
-void Backend::stopMonitorProcess() {
+void Backend::stopMonitorProcess(bool blockingCleanup) {
     m_meterDecayTimer.stop();
     if (m_monitorProc) {
-        m_monitorProc->disconnect(this);
-        if (m_monitorProc->state() != QProcess::NotRunning) {
-            m_monitorProc->terminate();
-            if (!m_monitorProc->waitForFinished(250)) {
-                m_monitorProc->kill();
-                m_monitorProc->waitForFinished(250);
-            }
-        }
-        m_monitorProc->deleteLater();
+        QProcess *proc = m_monitorProc;
         m_monitorProc = nullptr;
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            if (blockingCleanup) {
+                // Destructor-only bounded cleanup.
+                proc->kill();
+                proc->waitForFinished(100);
+                proc->deleteLater();
+            } else {
+                // Non-blocking async termination on live GUI thread.
+                connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+                proc->terminate();
+                QTimer::singleShot(150, proc, [proc] {
+                    if (proc->state() != QProcess::NotRunning)
+                        proc->kill();
+                });
+            }
+        } else {
+            proc->deleteLater();
+        }
     }
 }
 
@@ -1477,8 +1908,8 @@ void Backend::loadUiPreferences() {
     if (!file.open(QIODevice::ReadOnly))
         return;
     const QJsonObject obj = QJsonDocument::fromJson(file.readAll()).object();
-    m_preferredPalette = std::clamp(obj.value(QStringLiteral("palette")).toInt(0), 0, 4);
-    m_preferredVizMode = std::clamp(obj.value(QStringLiteral("vizMode")).toInt(0), 0, 4);
+    m_preferredPalette = std::clamp(obj.value(QStringLiteral("palette")).toInt(0), 0, 32);
+    m_preferredVizMode = std::clamp(obj.value(QStringLiteral("vizMode")).toInt(0), 0, 5);
 }
 
 void Backend::saveUiPreferences() {
@@ -1494,7 +1925,7 @@ void Backend::saveUiPreferences() {
 }
 
 void Backend::setPreferredPalette(int index) {
-    const int clamped = std::clamp(index, 0, 4);
+    const int clamped = std::clamp(index, 0, 32);
     if (clamped == m_preferredPalette)
         return;
     m_preferredPalette = clamped;
@@ -1503,7 +1934,7 @@ void Backend::setPreferredPalette(int index) {
 }
 
 void Backend::setPreferredVizMode(int mode) {
-    const int clamped = std::clamp(mode, 0, 4);
+    const int clamped = std::clamp(mode, 0, 5);
     if (clamped == m_preferredVizMode)
         return;
     m_preferredVizMode = clamped;

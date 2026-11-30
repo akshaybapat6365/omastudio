@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
+import QtQuick.Shapes
+import QtQuick.Window
 import OmaStudio 1.0
 
 ApplicationWindow {
@@ -15,41 +17,60 @@ ApplicationWindow {
     title: qsTr("Studio Audio")
     color: pal.bg
 
-    Material.theme: Material.Dark
+    Material.theme: pal.isDark ? Material.Dark : Material.Light
     Material.accent: pal.primary
     Material.background: pal.bg
     Material.foreground: pal.fg
     Material.roundedScale: Material.MediumScale
 
-    // Public UI state properties (also directly controllable from offscreen QA harnesses).
-    property int activeTab: 0
-    property int vizMode: backend ? backend.preferredVizMode : 0
-    property int paletteIndex: backend ? backend.preferredPalette : 0
+    // Context property aliases (prevent child property shadowing)
+    readonly property var audioAnalyzer: (typeof analyzer !== "undefined" && analyzer) ? analyzer : null
+    readonly property var appearanceCatalog: (typeof themeCatalog !== "undefined" && themeCatalog) ? themeCatalog : null
+
+    // Public UI state properties (directly controllable from keyboard & offscreen QA harnesses)
+    property int activeTab: 0         // 0=Tuning, 1=Apps, 2=Presets, 3=Style
+    property int vizMode: backend ? Math.max(0, Math.min(5, backend.preferredVizMode)) : 0
+    property int paletteIndex: 0
+    property bool appearanceVisible: false
+    property int appearanceTab: 0     // 0=Palette, 1=Grading, 2=Surfaces, 3=3D & Visuals, 4=Blueprints
     property bool helpVisible: false
     property bool showCrossover: true
     property bool showRightChannel: true
     property bool ambientEffects: true
     property bool qaStaticRender: false
     property real qaStagePhase: 0.36
+    property bool _initialized: false
 
     readonly property string sansFont: "Inter"
     readonly property string monoFont: "JetBrainsMono Nerd Font"
     readonly property string _lang: (typeof translator !== "undefined" && translator) ? translator.language : "en"
-    readonly property bool textInputFocused: presetNameField.activeFocus
+    readonly property bool textInputFocused: presetNameField.activeFocus || appearanceStudio.textInputFocused
     readonly property real liveLevelLeft: Math.max(backend ? backend.levelLeft : 0.0,
-                                                   analyzer ? analyzer.levelLeft : 0.0)
+                                                   audioAnalyzer ? audioAnalyzer.levelLeft : 0.0)
     readonly property real liveLevelRight: Math.max(backend ? backend.levelRight : 0.0,
-                                                    analyzer ? analyzer.levelRight : 0.0)
-    readonly property real liveBassEnergy: analyzer ? analyzer.bassEnergy : 0.0
-    readonly property real liveMidEnergy: analyzer ? analyzer.midEnergy : 0.0
-    readonly property real liveTrebleEnergy: analyzer ? analyzer.trebleEnergy : 0.0
+                                                    audioAnalyzer ? audioAnalyzer.levelRight : 0.0)
+    readonly property real liveBassEnergy: audioAnalyzer ? audioAnalyzer.bassEnergy : 0.0
+    readonly property real liveMidEnergy: audioAnalyzer ? audioAnalyzer.midEnergy : 0.0
+    readonly property real liveTrebleEnergy: audioAnalyzer ? audioAnalyzer.trebleEnergy : 0.0
     readonly property bool controlsEditable: backend ? (backend.isStudioProfile && !backend.bypassed) : false
     readonly property bool legacyProfileActive: backend ? (!backend.isStudioProfile && !backend.bypassed) : false
-    // Clean emerald studio LED indicator (never muddy olive on warm themes).
     readonly property color studioOkDot: pal.isOmarchyLive ? Qt.color("#34D399") : pal.ok
     property bool diagnosticsCopied: false
 
-    // Locale-aware numeric formatters reactive to live Omarchy language switches.
+    // Responsive Density & Font Scale metrics driven by Appearance Engine
+    readonly property int outerPad: pal.uiDensity === 0 ? 12 : (pal.uiDensity === 2 ? 22 : 18)
+    readonly property int outerVPad: pal.uiDensity === 0 ? 8 : (pal.uiDensity === 2 ? 16 : 12)
+    readonly property int gapUnit: pal.uiDensity === 0 ? 8 : (pal.uiDensity === 2 ? 15 : 12)
+    readonly property int paneGap: pal.uiDensity === 0 ? 12 : (pal.uiDensity === 2 ? 20 : 16)
+    readonly property int innerPad: pal.uiDensity === 0 ? 10 : (pal.uiDensity === 2 ? 18 : 14)
+    readonly property int knobDiameter: pal.uiDensity === 0 ? 74 : (pal.uiDensity === 2 ? 84 : 80)
+    readonly property bool showGlassSheen: pal.materialPreset !== 1 && pal.materialPreset !== 2
+
+    function fs(basePx) {
+        return Math.max(8, Math.round(basePx * pal.fontScale))
+    }
+
+    // Locale-aware numeric formatters reactive to live Omarchy language switches
     function fmtNum(val, decimals) {
         var _langDep = win._lang
         return Number(val).toLocaleString(Qt.locale(), "f", decimals)
@@ -73,17 +94,27 @@ ApplicationWindow {
     }
 
     function setVizMode(nextMode) {
-        var clamped = ((nextMode % 5) + 5) % 5
+        var clamped = ((Math.floor(nextMode) % 6) + 6) % 6
         win.vizMode = clamped
         if (backend && backend.preferredVizMode !== clamped)
             backend.preferredVizMode = clamped
     }
 
     function selectPalette(idx) {
-        var clamped = ((idx % pal.paletteCount) + pal.paletteCount) % pal.paletteCount
+        var clamped = ((Math.floor(idx) % pal.paletteCount) + pal.paletteCount) % pal.paletteCount
         win.paletteIndex = clamped
+        pal.select(clamped)
         if (backend && backend.preferredPalette !== clamped)
             backend.preferredPalette = clamped
+    }
+
+    function selectTheme(id) {
+        return pal.selectById(id)
+    }
+
+    function seed3dDemo() {
+        if (terrain3dLoader.item && typeof terrain3dLoader.item.seedDemo === "function")
+            terrain3dLoader.item.seedDemo()
     }
 
     function isProfileHighlighted(id) {
@@ -108,24 +139,55 @@ ApplicationWindow {
         }
     }
 
+    function _syncWindowLifecycle() {
+        var isHidden = !win.visible
+                       || win.visibility === Window.Hidden
+                       || win.visibility === Window.Minimized
+                       || Qt.application.state === Qt.ApplicationSuspended
+                       || Qt.application.state === Qt.ApplicationHidden
+        var activeNow = !isHidden
+        if (win.audioAnalyzer && typeof win.audioAnalyzer.setWindowVisible === "function")
+            win.audioAnalyzer.setWindowVisible(activeNow)
+        if (backend && typeof backend.setWindowActive === "function")
+            backend.setWindowActive(activeNow)
+    }
+
+    Component.onCompleted: {
+        win._initialized = true
+        win._syncWindowLifecycle()
+    }
+
+    onVisibleChanged: win._syncWindowLifecycle()
+    onVisibilityChanged: win._syncWindowLifecycle()
+
     onPaletteIndexChanged: {
-        if (pal.paletteIndex !== win.paletteIndex)
+        if (win._initialized && pal.paletteIndex !== win.paletteIndex)
             pal.select(win.paletteIndex)
+    }
+
+    onQaStaticRenderChanged: {
+        if (win.qaStaticRender)
+            win.seed3dDemo()
+    }
+
+    Connections {
+        target: Qt.application
+        function onStateChanged() {
+            win._syncWindowLifecycle()
+        }
     }
 
     Connections {
         target: backend
         function onPreferencesChanged() {
-            if (backend.preferredPalette !== win.paletteIndex)
-                win.paletteIndex = backend.preferredPalette
             if (backend.preferredVizMode !== win.vizMode)
-                win.vizMode = backend.preferredVizMode
+                win.vizMode = Math.max(0, Math.min(5, backend.preferredVizMode))
         }
     }
 
     StudioPalette {
         id: pal
-        paletteIndex: win.paletteIndex
+        catalogSource: win.appearanceCatalog
     }
 
     Timer {
@@ -148,6 +210,8 @@ ApplicationWindow {
         onActivated: {
             if (win.helpVisible)
                 win.helpVisible = false
+            else if (win.appearanceVisible)
+                win.appearanceVisible = false
             else if (legacyPopup.visible)
                 legacyPopup.close()
             else if (win.textInputFocused)
@@ -194,19 +258,25 @@ ApplicationWindow {
         sequence: "V"
         context: Qt.ApplicationShortcut
         enabled: !win.textInputFocused
-        onActivated: win.setVizMode((win.vizMode + 1) % 5)
+        onActivated: win.setVizMode((win.vizMode + 1) % 6)
     }
     Shortcut {
         sequence: "C"
         context: Qt.ApplicationShortcut
         enabled: !win.textInputFocused
-        onActivated: win.selectPalette((win.paletteIndex + 1) % pal.paletteCount)
+        onActivated: pal.cycle()
+    }
+    Shortcut {
+        sequences: ["A", ","]
+        context: Qt.ApplicationShortcut
+        enabled: !win.textInputFocused
+        onActivated: win.appearanceVisible = !win.appearanceVisible
     }
     Shortcut {
         sequence: "D"
         context: Qt.ApplicationShortcut
         enabled: !win.textInputFocused
-        onActivated: if (analyzer) analyzer.toggleDemoMode()
+        onActivated: if (win.audioAnalyzer) win.audioAnalyzer.toggleDemoMode()
     }
     Shortcut {
         sequence: "M"
@@ -217,23 +287,33 @@ ApplicationWindow {
     Shortcut {
         sequence: "R"
         context: Qt.ApplicationShortcut
-        enabled: !win.textInputFocused && win.controlsEditable
+        enabled: !win.textInputFocused && win.controlsEditable && !win.appearanceVisible
         onActivated: if (backend) backend.resetToProfileDefaults()
     }
     Shortcut {
         sequences: [StandardKey.Undo]
         context: Qt.ApplicationShortcut
-        enabled: !win.textInputFocused && backend && backend.canUndo
-        onActivated: backend.undo()
+        enabled: !win.textInputFocused
+        onActivated: {
+            if (win.appearanceVisible && win.appearanceCatalog && win.appearanceCatalog.canUndo)
+                win.appearanceCatalog.undo()
+            else if (backend && backend.canUndo)
+                backend.undo()
+        }
     }
     Shortcut {
         sequences: [StandardKey.Redo]
         context: Qt.ApplicationShortcut
-        enabled: !win.textInputFocused && backend && backend.canRedo
-        onActivated: backend.redo()
+        enabled: !win.textInputFocused
+        onActivated: {
+            if (win.appearanceVisible && win.appearanceCatalog && win.appearanceCatalog.canRedo)
+                win.appearanceCatalog.redo()
+            else if (backend && backend.canRedo)
+                backend.redo()
+        }
     }
 
-    // Layered GPU-accelerated atmospheric dual-bloom backdrop.
+    // 4-Mode Pure GPU Shader Backdrop (Aurora / Spotlight / Tech Grid / Pure Solid)
     StudioAmbientBackdrop {
         anchors.fill: parent
         studioPalette: pal
@@ -242,6 +322,7 @@ ApplicationWindow {
         trebleEnergy: win.liveTrebleEnergy
         effectsEnabled: win.ambientEffects
         bypassed: backend ? backend.bypassed : false
+        animate: !win.qaStaticRender
         phase: win.qaStagePhase
     }
 
@@ -254,26 +335,26 @@ ApplicationWindow {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.leftMargin: 18
-            anchors.rightMargin: 18
-            anchors.topMargin: 12
-            anchors.bottomMargin: 12
-            spacing: 12
+            anchors.leftMargin: win.outerPad
+            anchors.rightMargin: win.outerPad
+            anchors.topMargin: win.outerVPad
+            anchors.bottomMargin: win.outerVPad
+            spacing: win.gapUnit
 
             // =================================================================
-            // 1. SLEEK SINGLE TOP BAR (52px)
+            // 1. SLEEK SINGLE TOP BAR (52px standard / 42px compact header)
             // =================================================================
             RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: false
-                Layout.preferredHeight: 52
-                Layout.maximumHeight: 52
-                spacing: 12
+                Layout.preferredHeight: pal.compactHeader ? 42 : 52
+                Layout.maximumHeight: pal.compactHeader ? 42 : 52
+                spacing: 10
 
-                // Left: Iconic aperture emblem + Studio Audio + Studio Ultra v2.0 pill
+                // Left: Pure-GPU Aperture Emblem + Studio Audio + Studio Ultra v2.0 pill
                 StudioLogoMark {
-                    Layout.preferredWidth: 36
-                    Layout.preferredHeight: 36
+                    Layout.preferredWidth: pal.compactHeader ? 30 : 36
+                    Layout.preferredHeight: pal.compactHeader ? 30 : 36
                     studioPalette: pal
                     energy: win.liveBassEnergy
                     bypassed: backend ? backend.bypassed : false
@@ -284,64 +365,57 @@ ApplicationWindow {
                     Layout.alignment: Qt.AlignVCenter
 
                     RowLayout {
-                        spacing: 10
+                        spacing: 9
 
                         Text {
                             text: qsTr("Studio Audio")
                             font.family: win.sansFont
-                            font.pixelSize: 17
+                            font.pixelSize: win.fs(pal.compactHeader ? 15 : 17)
                             font.weight: Font.DemiBold
                             color: pal.fg
                         }
 
                         StudioStatusPill {
-                            visible: win.width >= 880
+                            visible: win.width >= 900
                             text: "Studio Ultra v2.0"
                             monospace: true
-                            fontSize: 10
-                            horizontalPadding: 10
-                            verticalPadding: 4
+                            fontSize: win.fs(10)
+                            horizontalPadding: 9
+                            verticalPadding: pal.compactHeader ? 3 : 4
                             dotColor: backend && !backend.bypassed ? win.studioOkDot : pal.muted
-                            primaryColor: pal.primary
-                            secondaryColor: pal.secondary
-                            accentTextColor: pal.onPrimary
-                            surfaceColor: pal.panelFill
-                            borderColor: pal.borderSubtle
-                            glassTopColor: pal.glassTop
-                            textColor: pal.fg
-                            mutedColor: pal.textSecondary
-                            cornerRadius: pal.pillRadius
+                            studioPalette: pal
                             sansFont: win.sansFont
                             monoFont: win.monoFont
                         }
                     }
 
                     Text {
-                        visible: backend && backend.statusMessage.length > 0 && win.width >= 1000
+                        visible: !pal.compactHeader && backend && backend.statusMessage.length > 0 && win.width >= 1040
                         text: backend ? backend.statusMessage : ""
                         font.family: win.sansFont
-                        font.pixelSize: 10
+                        font.pixelSize: win.fs(10)
                         color: pal.muted
                         elide: Text.ElideRight
-                        Layout.maximumWidth: 320
+                        Layout.maximumWidth: 300
                     }
                 }
 
                 Item { Layout.fillWidth: true }
 
-                // Center-Right: Sleek 5-Orb Jewel Palette Switcher Pill (Shortcut C)
+                // Center-Right: Quick Active Theme Swatch Pill (click -> Style tab; C cycles)
                 Rectangle {
-                    id: paletteStrip
-                    implicitWidth: paletteRow.implicitWidth + 20
-                    implicitHeight: 36
+                    id: quickThemePill
+                    visible: win.width >= 920
+                    implicitWidth: quickThemeRow.implicitWidth + 18
+                    implicitHeight: pal.compactHeader ? 32 : 36
                     radius: height / 2
-                    color: pal.panelFill
+                    color: quickThemeMouse.containsMouse ? pal.panelElevated : pal.panelFill
                     border.width: 1
-                    border.color: pal.borderSubtle
+                    border.color: win.activeTab === 3 ? pal.accentRim : pal.borderSubtle
                     Layout.alignment: Qt.AlignVCenter
 
-                    // Top glass specular hairline
                     Rectangle {
+                        visible: win.showGlassSheen
                         anchors.top: parent.top
                         anchors.topMargin: 1
                         anchors.left: parent.left
@@ -353,134 +427,97 @@ ApplicationWindow {
                     }
 
                     Row {
-                        id: paletteRow
+                        id: quickThemeRow
                         anchors.centerIn: parent
                         spacing: 7
 
-                        Repeater {
-                            model: pal.palettes
-
-                            delegate: Item {
-                                id: swatchWrap
-                                required property var modelData
-                                readonly property bool selected: win.paletteIndex === modelData.index
-                                width: 18
-                                height: 18
-                                anchors.verticalCenter: parent.verticalCenter
-
-                                // Ambient active jewel bloom
-                                Rectangle {
-                                    visible: swatchWrap.selected
-                                    anchors.centerIn: parent
-                                    width: 22
-                                    height: 22
-                                    radius: 11
-                                    color: Qt.rgba(Qt.color(modelData.primary).r,
-                                                   Qt.color(modelData.primary).g,
-                                                   Qt.color(modelData.primary).b, 0.24)
-                                }
-
-                                // Crisp active selection ring
-                                Rectangle {
-                                    anchors.centerIn: parent
-                                    width: swatchWrap.selected ? 18 : 13
-                                    height: width
-                                    radius: width / 2
-                                    color: "transparent"
-                                    border.width: swatchWrap.selected ? 1.5 : 0
-                                    border.color: pal.fg
-                                    opacity: swatchWrap.selected ? 0.94 : 0.0
-                                    Behavior on width { NumberAnimation { duration: 130; easing.type: Easing.OutCubic } }
-                                }
-
-                                // Dual-tone luminous jewel orb with specular highlight glint
-                                Rectangle {
-                                    anchors.centerIn: parent
-                                    width: swatchWrap.selected ? 11 : (swatchMouse.containsMouse ? 12 : 10)
-                                    height: width
-                                    radius: width / 2
-                                    border.width: 1
-                                    border.color: Qt.rgba(1.0, 1.0, 1.0, 0.30)
-                                    gradient: Gradient {
-                                        GradientStop { position: 0.0; color: modelData.primary }
-                                        GradientStop { position: 1.0; color: modelData.secondary }
-                                    }
-                                    Behavior on width { NumberAnimation { duration: 110 } }
-
-                                    Rectangle {
-                                        x: 2
-                                        y: 2
-                                        width: 3
-                                        height: 3
-                                        radius: 1.5
-                                        color: Qt.rgba(1.0, 1.0, 1.0, 0.55)
-                                    }
-                                }
-
-                                MouseArea {
-                                    id: swatchMouse
-                                    anchors.fill: parent
-                                    anchors.margins: -3
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: win.selectPalette(modelData.index)
-                                }
+                        // 3-dot active palette triad
+                        Row {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 3
+                            Rectangle {
+                                width: 8; height: 8; radius: 4
+                                color: pal.primary
+                                border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.30)
+                            }
+                            Rectangle {
+                                width: 8; height: 8; radius: 4
+                                color: pal.secondary
+                                border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.25)
+                            }
+                            Rectangle {
+                                width: 8; height: 8; radius: 4
+                                color: pal.highlight
+                                border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.25)
                             }
                         }
 
-                        Rectangle {
-                            visible: win.width >= 960
-                            width: 1
-                            height: 14
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: pal.borderSubtle
-                        }
-
                         Text {
-                            visible: win.width >= 960
-                            text: pal.name
                             anchors.verticalCenter: parent.verticalCenter
+                            text: pal.name
                             font.family: win.sansFont
-                            font.pixelSize: 11
+                            font.pixelSize: win.fs(11)
                             font.weight: Font.Medium
-                            color: pal.textSecondary
+                            color: pal.fg
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
                         }
                     }
+
+                    MouseArea {
+                        id: quickThemeMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.activeTab = 3
+                    }
+                }
+
+                // Dedicated Appearance & Settings Studio Launcher Pill (A / ,)
+                StudioStatusPill {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredHeight: pal.compactHeader ? 32 : 36
+                    text: qsTr("Appearance")
+                    shortcutHint: "A"
+                    active: win.appearanceVisible
+                    glowActive: win.appearanceVisible
+                    clickable: true
+                    dotColor: pal.secondary
+                    studioPalette: pal
+                    primaryColor: pal.secondary
+                    sansFont: win.sansFont
+                    monoFont: win.monoFont
+                    fontSize: win.fs(11)
+                    horizontalPadding: 11
+                    verticalPadding: pal.compactHeader ? 5 : 7
+                    onClicked: win.appearanceVisible = !win.appearanceVisible
                 }
 
                 // Prominent Tactile Glowing DSP Active / Bypassed Pill (Space)
                 StudioStatusPill {
                     id: bypassPill
                     Layout.alignment: Qt.AlignVCenter
-                    Layout.preferredHeight: 36
+                    Layout.preferredHeight: pal.compactHeader ? 32 : 36
                     text: backend && backend.bypassed ? qsTr("Bypassed") : qsTr("DSP Active")
                     shortcutHint: "Space"
                     active: backend ? !backend.bypassed : true
                     solidActive: true
                     glowActive: true
                     clickable: true
-                    dotColor: backend && backend.bypassed ? pal.muted : pal.onPrimary
-                    primaryColor: pal.primary
-                    secondaryColor: pal.secondary
-                    accentTextColor: pal.onPrimary
-                    surfaceColor: pal.panelFill
-                    borderColor: pal.borderSubtle
-                    glassTopColor: pal.glassTop
-                    textColor: pal.fg
-                    mutedColor: pal.textSecondary
-                    cornerRadius: pal.pillRadius
+                    dotColor: backend && backend.bypassed ? pal.muted : pal.primaryFg
+                    studioPalette: pal
                     sansFont: win.sansFont
                     monoFont: win.monoFont
-                    fontSize: 12
-                    horizontalPadding: 14
-                    verticalPadding: 7
+                    fontSize: win.fs(12)
+                    horizontalPadding: 13
+                    verticalPadding: pal.compactHeader ? 5 : 7
                     onClicked: if (backend) backend.toggleBypass()
                 }
 
                 // Refined Pill Glass Utility Actions: Undo, Redo, Reset, Help (?)
                 Rectangle {
                     implicitWidth: actionStripRow.implicitWidth + 10
-                    implicitHeight: 36
+                    implicitHeight: pal.compactHeader ? 32 : 36
                     radius: height / 2
                     color: pal.panelFill
                     border.width: 1
@@ -488,6 +525,7 @@ ApplicationWindow {
                     Layout.alignment: Qt.AlignVCenter
 
                     Rectangle {
+                        visible: win.showGlassSheen
                         anchors.top: parent.top
                         anchors.topMargin: 1
                         anchors.left: parent.left
@@ -505,18 +543,15 @@ ApplicationWindow {
 
                         // Undo (Ctrl+Z)
                         Rectangle {
-                            width: 28
-                            height: 28
-                            radius: 14
+                            width: 26; height: 26; radius: 13
                             color: undoMouse.containsMouse && undoMouse.enabled ? pal.panelElevated : "transparent"
-                            opacity: backend && backend.canUndo ? 1.0 : 0.50
-                            Behavior on color { ColorAnimation { duration: 110 } }
+                            opacity: backend && backend.canUndo ? 1.0 : 0.45
 
                             Text {
                                 anchors.centerIn: parent
                                 text: "↶"
                                 font.family: win.sansFont
-                                font.pixelSize: 16
+                                font.pixelSize: 15
                                 color: pal.fg
                             }
 
@@ -532,18 +567,15 @@ ApplicationWindow {
 
                         // Redo (Ctrl+Shift+Z)
                         Rectangle {
-                            width: 28
-                            height: 28
-                            radius: 14
+                            width: 26; height: 26; radius: 13
                             color: redoMouse.containsMouse && redoMouse.enabled ? pal.panelElevated : "transparent"
-                            opacity: backend && backend.canRedo ? 1.0 : 0.50
-                            Behavior on color { ColorAnimation { duration: 110 } }
+                            opacity: backend && backend.canRedo ? 1.0 : 0.45
 
                             Text {
                                 anchors.centerIn: parent
                                 text: "↷"
                                 font.family: win.sansFont
-                                font.pixelSize: 16
+                                font.pixelSize: 15
                                 color: pal.fg
                             }
 
@@ -559,12 +591,9 @@ ApplicationWindow {
 
                         // Reset profile defaults (R)
                         Rectangle {
-                            width: 28
-                            height: 28
-                            radius: 14
+                            width: 26; height: 26; radius: 13
                             color: resetMouse.containsMouse && resetMouse.enabled ? pal.panelElevated : "transparent"
-                            opacity: win.controlsEditable ? 1.0 : 0.50
-                            Behavior on color { ColorAnimation { duration: 110 } }
+                            opacity: win.controlsEditable ? 1.0 : 0.45
 
                             Text {
                                 anchors.centerIn: parent
@@ -585,23 +614,19 @@ ApplicationWindow {
                         }
 
                         Rectangle {
-                            width: 1
-                            height: 14
+                            width: 1; height: 14
                             anchors.verticalCenter: parent.verticalCenter
                             color: pal.borderSubtle
                         }
 
                         // Shortcuts Help (?)
                         Rectangle {
-                            width: 28
-                            height: 28
-                            radius: 14
+                            width: 26; height: 26; radius: 13
                             color: win.helpVisible
                                    ? pal.accentWashStrong
                                    : (helpMouse.containsMouse ? pal.panelElevated : "transparent")
                             border.width: win.helpVisible ? 1 : 0
                             border.color: pal.accentRim
-                            Behavior on color { ColorAnimation { duration: 110 } }
 
                             Text {
                                 anchors.centerIn: parent
@@ -644,16 +669,14 @@ ApplicationWindow {
                     spacing: 10
 
                     Rectangle {
-                        width: 7
-                        height: 7
-                        radius: 4
+                        width: 7; height: 7; radius: 4
                         color: pal.danger
                     }
 
                     Text {
                         text: backend ? backend.errorBanner : ""
                         font.family: win.sansFont
-                        font.pixelSize: 11
+                        font.pixelSize: win.fs(11)
                         color: pal.fg
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
@@ -662,13 +685,8 @@ ApplicationWindow {
                     StudioStatusPill {
                         text: qsTr("Dismiss")
                         clickable: true
+                        studioPalette: pal
                         primaryColor: pal.danger
-                        surfaceColor: pal.panelElevated
-                        borderColor: Qt.rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.50)
-                        glassTopColor: pal.glassTop
-                        textColor: pal.fg
-                        mutedColor: pal.muted
-                        cornerRadius: pal.pillRadius
                         sansFont: win.sansFont
                         monoFont: win.monoFont
                         onClicked: if (backend) backend.clearErrorBanner()
@@ -682,10 +700,10 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: false
-                Layout.preferredHeight: 64
-                Layout.maximumHeight: 64
-                Layout.minimumHeight: 60
-                spacing: 10
+                Layout.preferredHeight: pal.uiDensity === 0 ? 56 : (pal.uiDensity === 2 ? 68 : 62)
+                Layout.maximumHeight: 68
+                Layout.minimumHeight: 54
+                spacing: pal.uiDensity === 0 ? 8 : 10
 
                 StudioProfileCard {
                     Layout.fillWidth: true
@@ -696,19 +714,7 @@ ApplicationWindow {
                     shortcutKey: "1"
                     active: win.isProfileHighlighted("studio-deep")
                     bypassed: backend ? backend.bypassed : false
-                    primaryColor: pal.primary
-                    secondaryColor: pal.secondary
-                    surfaceColor: pal.panelFill
-                    surfaceElevatedColor: pal.panelElevated
-                    borderColor: pal.borderSubtle
-                    glassTopColor: pal.glassTop
-                    glassSheenColor: pal.glassSheen
-                    accentWashColor: pal.accentWash
-                    accentRimColor: pal.accentRim
-                    textColor: pal.fg
-                    secondaryTextColor: pal.textSecondary
-                    mutedColor: pal.muted
-                    cornerRadius: pal.controlRadius
+                    studioPalette: pal
                     sansFont: win.sansFont
                     monoFont: win.monoFont
                     onClicked: if (backend) backend.switchProfile("studio-deep")
@@ -723,19 +729,7 @@ ApplicationWindow {
                     shortcutKey: "2"
                     active: win.isProfileHighlighted("studio-spatial")
                     bypassed: backend ? backend.bypassed : false
-                    primaryColor: pal.primary
-                    secondaryColor: pal.secondary
-                    surfaceColor: pal.panelFill
-                    surfaceElevatedColor: pal.panelElevated
-                    borderColor: pal.borderSubtle
-                    glassTopColor: pal.glassTop
-                    glassSheenColor: pal.glassSheen
-                    accentWashColor: pal.accentWash
-                    accentRimColor: pal.accentRim
-                    textColor: pal.fg
-                    secondaryTextColor: pal.textSecondary
-                    mutedColor: pal.muted
-                    cornerRadius: pal.controlRadius
+                    studioPalette: pal
                     sansFont: win.sansFont
                     monoFont: win.monoFont
                     onClicked: if (backend) backend.switchProfile("studio-spatial")
@@ -750,19 +744,7 @@ ApplicationWindow {
                     shortcutKey: "3"
                     active: win.isProfileHighlighted("studio-ref")
                     bypassed: backend ? backend.bypassed : false
-                    primaryColor: pal.primary
-                    secondaryColor: pal.secondary
-                    surfaceColor: pal.panelFill
-                    surfaceElevatedColor: pal.panelElevated
-                    borderColor: pal.borderSubtle
-                    glassTopColor: pal.glassTop
-                    glassSheenColor: pal.glassSheen
-                    accentWashColor: pal.accentWash
-                    accentRimColor: pal.accentRim
-                    textColor: pal.fg
-                    secondaryTextColor: pal.textSecondary
-                    mutedColor: pal.muted
-                    cornerRadius: pal.controlRadius
+                    studioPalette: pal
                     sansFont: win.sansFont
                     monoFont: win.monoFont
                     onClicked: if (backend) backend.switchProfile("studio-ref")
@@ -777,25 +759,13 @@ ApplicationWindow {
                     shortcutKey: "4"
                     active: win.isProfileHighlighted("studio-voice")
                     bypassed: backend ? backend.bypassed : false
-                    primaryColor: pal.primary
-                    secondaryColor: pal.secondary
-                    surfaceColor: pal.panelFill
-                    surfaceElevatedColor: pal.panelElevated
-                    borderColor: pal.borderSubtle
-                    glassTopColor: pal.glassTop
-                    glassSheenColor: pal.glassSheen
-                    accentWashColor: pal.accentWash
-                    accentRimColor: pal.accentRim
-                    textColor: pal.fg
-                    secondaryTextColor: pal.textSecondary
-                    mutedColor: pal.muted
-                    cornerRadius: pal.controlRadius
+                    studioPalette: pal
                     sansFont: win.sansFont
                     monoFont: win.monoFont
                     onClicked: if (backend) backend.switchProfile("studio-voice")
                 }
 
-                // Sleek Smoked-Glass Legacy & Raw Profiles Dropdown Card
+                // Sleek Legacy & Raw Profiles Dropdown Card
                 Rectangle {
                     id: legacyButton
                     Layout.preferredWidth: 118
@@ -807,14 +777,11 @@ ApplicationWindow {
                     border.width: 1
                     border.color: win.legacyProfileActive
                                   ? pal.accentRim
-                                  : (legacyBtnMouse.containsMouse ? Qt.rgba(1.0, 1.0, 1.0, 0.22) : pal.borderSubtle)
+                                  : (legacyBtnMouse.containsMouse ? Qt.rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.24) : pal.borderSubtle)
                     clip: true
 
-                    Behavior on color { ColorAnimation { duration: 130 } }
-                    Behavior on border.color { ColorAnimation { duration: 130 } }
-
-                    // Subtle concave upper glass sheen
                     Rectangle {
+                        visible: win.showGlassSheen
                         anchors.top: parent.top
                         anchors.left: parent.left
                         anchors.right: parent.right
@@ -825,8 +792,8 @@ ApplicationWindow {
                         }
                     }
 
-                    // Top specular hairline
                     Rectangle {
+                        visible: win.showGlassSheen
                         anchors.top: parent.top
                         anchors.topMargin: 1
                         anchors.left: parent.left
@@ -841,9 +808,9 @@ ApplicationWindow {
                         anchors.fill: parent
                         anchors.leftMargin: 13
                         anchors.rightMargin: 11
-                        anchors.topMargin: 11
-                        anchors.bottomMargin: 10
-                        spacing: 4
+                        anchors.topMargin: 10
+                        anchors.bottomMargin: 9
+                        spacing: 3
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -853,7 +820,7 @@ ApplicationWindow {
                             Text {
                                 text: win.legacyProfileActive ? win.activeLegacyDisplayName() : qsTr("Legacy")
                                 font.family: win.sansFont
-                                font.pixelSize: 13
+                                font.pixelSize: win.fs(13)
                                 font.weight: win.legacyProfileActive ? Font.DemiBold : Font.Medium
                                 color: win.legacyProfileActive ? pal.primary : pal.fg
                                 elide: Text.ElideRight
@@ -871,7 +838,7 @@ ApplicationWindow {
                         Text {
                             text: qsTr("Raw & EQ")
                             font.family: win.sansFont
-                            font.pixelSize: 11
+                            font.pixelSize: win.fs(11)
                             color: pal.muted
                             elide: Text.ElideRight
                             Layout.fillWidth: true
@@ -903,7 +870,7 @@ ApplicationWindow {
 
                         background: Rectangle {
                             radius: pal.cardRadius
-                            color: Qt.rgba(pal.surfaceElevated.r, pal.surfaceElevated.g, pal.surfaceElevated.b, 0.96)
+                            color: Qt.rgba(pal.surfaceElevated.r, pal.surfaceElevated.g, pal.surfaceElevated.b, 0.97)
                             border.width: 1
                             border.color: pal.borderSubtle
                         }
@@ -938,10 +905,10 @@ ApplicationWindow {
                                     readonly property bool selected: backend && backend.activeProfile === modelData.id
                                     Layout.fillWidth: true
                                     height: 38
-                                    radius: pal.controlRadius - 2
+                                    radius: Math.max(4, pal.controlRadius - 2)
                                     color: selected
                                            ? pal.accentWash
-                                           : (rowMouse.containsMouse ? Qt.rgba(1.0, 1.0, 1.0, 0.06) : "transparent")
+                                           : (rowMouse.containsMouse ? Qt.rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.06) : "transparent")
                                     border.width: selected ? 1 : 0
                                     border.color: pal.accentRim
 
@@ -952,9 +919,7 @@ ApplicationWindow {
                                         spacing: 8
 
                                         Rectangle {
-                                            width: 6
-                                            height: 6
-                                            radius: 3
+                                            width: 6; height: 6; radius: 3
                                             color: selected ? pal.primary : "transparent"
                                             border.width: selected ? 0 : 1
                                             border.color: pal.borderSubtle
@@ -1001,23 +966,29 @@ ApplicationWindow {
             }
 
             // =================================================================
-            // 3. MAIN DUAL-PANE LIQUID-GLASS WORKSPACE (59% Left / 41% Right)
+            // 3. DUAL-PANE LIQUID-GLASS WORKSPACE (Swaps Left/Right via panelPosition!)
             // =================================================================
-            RowLayout {
+            Item {
+                id: workspaceArea
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: 16
+
+                readonly property bool consoleOnLeft: pal.panelPosition === 1
+                readonly property int consoleW: Math.max(360, Math.round((width - win.paneGap) * 0.41))
+                readonly property int stageW: Math.max(420, width - win.paneGap - consoleW)
 
                 // -------------------------------------------------------------
-                // LEFT HERO CHAMBER (~59%): Visualizer Stage + Master + Status
+                // HERO GPU VISUALIZER STAGE + MASTER OUTPUT + TELEMETRY (~59%)
                 // -------------------------------------------------------------
                 ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredWidth: Math.round((mirroredRoot.width - 52) * 0.59)
-                    spacing: 12
+                    id: heroPane
+                    x: workspaceArea.consoleOnLeft ? (workspaceArea.consoleW + win.paneGap) : 0
+                    y: 0
+                    width: workspaceArea.stageW
+                    height: workspaceArea.height
+                    spacing: win.gapUnit
 
-                    // A. UNIFIED DEEP-WELL SMOKED-GLASS VISUALIZER STAGE
+                    // A. UNIFIED DEEP-WELL GPU VISUALIZER STAGE (6 Modes!)
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
@@ -1028,8 +999,8 @@ ApplicationWindow {
                         border.color: pal.borderSubtle
                         clip: true
 
-                        // Soft upper liquid-glass sheen
                         Rectangle {
+                            visible: win.showGlassSheen
                             anchors.top: parent.top
                             anchors.left: parent.left
                             anchors.right: parent.right
@@ -1040,8 +1011,8 @@ ApplicationWindow {
                             }
                         }
 
-                        // Specular top edge hairline
                         Rectangle {
+                            visible: win.showGlassSheen
                             anchors.top: parent.top
                             anchors.topMargin: 1
                             anchors.left: parent.left
@@ -1054,19 +1025,21 @@ ApplicationWindow {
 
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 14
+                            anchors.margins: win.innerPad
                             spacing: 10
 
-                            // Single-row floating translucent visualization pill bar
+                            // Single-row 6-mode floating translucent visualization pill bar
                             StudioSpectrumBar {
                                 id: spectrumBar
                                 Layout.fillWidth: true
                                 Layout.fillHeight: false
                                 Layout.preferredHeight: implicitHeight
                                 activeView: win.vizMode
-                                audioAnalyzer: analyzer
+                                audioAnalyzer: win.audioAnalyzer
                                 studioPalette: pal
+                                measuredFps: win.qaStaticRender ? 0 : (win.audioAnalyzer ? win.audioAnalyzer.measuredFps : 0)
                                 bypassed: backend ? backend.bypassed : false
+                                animateTransitions: !win.qaStaticRender
                                 sansFont: win.sansFont
                                 monoFont: win.monoFont
                                 onViewSelected: function(index) {
@@ -1074,49 +1047,114 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Full-height living visualization canvas + segmented OLED meters
+                            // Full-height living GPU visualization stage + GLSL OLED meters
                             RowLayout {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 spacing: 12
 
-                                // Deep Recessed Acoustic Chamber
+                                // Deep Recessed Optical Chamber
                                 Rectangle {
                                     id: stageFrame
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     radius: pal.controlRadius
-                                    color: pal.panelWell
+                                    color: pal.vizWell
                                     border.width: 1
                                     border.color: pal.borderSubtle
                                     clip: true
 
-                                    // Modes 0 (Aurora), 1 (OLED Bars), 4 (Phosphor Vectorscope)
-                                    SpectrumItem {
-                                        id: spectrumView
+                                    // Mode 0: Real QtQuick3D 3D Sonic Landscape (Lazy Loader: ZERO inactive View3D!)
+                                    Loader {
+                                        id: terrain3dLoader
+                                        anchors.fill: parent
+                                        active: win.vizMode === 0
+                                        visible: active
+                                        onLoaded: {
+                                            if (item && (win.qaStaticRender || (win.audioAnalyzer && win.audioAnalyzer.demoMode)))
+                                                item.seedDemo()
+                                        }
+                                        sourceComponent: Component {
+                                            Studio3DLandscape {
+                                                source: win.audioAnalyzer
+                                                studioPalette: pal
+                                                active: win.vizMode === 0
+                                                animate: !win.qaStaticRender
+                                                bypassed: backend ? backend.bypassed : false
+                                                bassEnergy: win.liveBassEnergy
+                                                midEnergy: win.liveMidEnergy
+                                                radius: pal.controlRadius
+                                                sansFont: win.sansFont
+                                                monoFont: win.monoFont
+                                            }
+                                        }
+                                    }
+
+                                    // Mode 1: Real QtQuick3D 3D Dell XPS 17 Spatial Soundfield (Lazy Loader: ZERO inactive View3D!)
+                                    Loader {
+                                        id: stage3dLoader
+                                        anchors.fill: parent
+                                        active: win.vizMode === 1
+                                        visible: active
+                                        sourceComponent: Component {
+                                            StudioSoundstage {
+                                                studioPalette: pal
+                                                active: win.vizMode === 1
+                                                spatialXtc: backend ? backend.spatialXtc : 0.28
+                                                stageDepth: backend ? backend.stageDepth : 0.85
+                                                bassDepth: backend ? backend.bassDepth : 1.0
+                                                warmthBody: backend ? backend.warmthBody : 1.0
+                                                excursionGuard: backend ? backend.excursionGuard : true
+                                                bypassed: backend ? backend.bypassed : false
+                                                bassEnergy: win.liveBassEnergy
+                                                midEnergy: win.liveMidEnergy
+                                                stereoWidth: win.audioAnalyzer ? win.audioAnalyzer.stereoWidth : 0.0
+                                                profileLabel: backend ? backend.activeProfileLabel : ""
+                                                defaultSpatialXtc: backend ? backend.defaultValueFor("spatialXtc") : 0.28
+                                                defaultStageDepth: backend ? backend.defaultValueFor("stageDepth") : 0.85
+                                                interactive: win.controlsEditable
+                                                animate: !win.qaStaticRender
+                                                animationPhase: win.qaStagePhase
+                                                guardColor: win.studioOkDot
+                                                borderColor: "transparent"
+                                                radius: pal.controlRadius
+                                                sansFont: win.sansFont
+                                                monoFont: win.monoFont
+                                                onSpatialXtcMoved: function(newValue) {
+                                                    if (backend && win.controlsEditable)
+                                                        backend.spatialXtc = newValue
+                                                }
+                                                onStageDepthMoved: function(newValue) {
+                                                    if (backend && win.controlsEditable)
+                                                        backend.stageDepth = newValue
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Modes 2 (GPU Aurora), 3 (GPU OLED Bars), 5 (GPU Vectorscope)
+                                    StudioGpuViz {
+                                        id: gpuSpectrumView
                                         anchors.fill: parent
                                         visible: spectrumBar.spectrumMode >= 0
-                                        source: analyzer
+                                        active: visible
+                                        source: win.audioAnalyzer
+                                        studioPalette: pal
                                         mode: Math.max(0, spectrumBar.spectrumMode)
-                                        primaryColor: pal.primary
-                                        secondaryColor: pal.secondary
-                                        highlightColor: pal.highlight
-                                        gridColor: pal.grid
-                                        textColor: pal.textSecondary
-                                        surfaceColor: pal.panelWell
-                                        radius: pal.controlRadius
                                         bassDepth: backend ? backend.bassDepth : 1.0
                                         spatialXtc: backend ? backend.spatialXtc : 0.28
                                         bypassed: backend ? backend.bypassed : false
+                                        phase: win.qaStagePhase
+                                        monoFont: win.monoFont
                                     }
 
                                     // Gentle floating glass invitation pill when audio is silent & Demo is off
                                     Rectangle {
-                                        visible: spectrumView.visible
-                                                 && analyzer && !analyzer.hasSignal && !analyzer.demoMode
+                                        visible: (win.vizMode === 0 || gpuSpectrumView.visible)
+                                                 && win.audioAnalyzer && !win.audioAnalyzer.hasSignal && !win.audioAnalyzer.demoMode
                                         anchors.horizontalCenter: parent.horizontalCenter
                                         anchors.bottom: parent.bottom
-                                        anchors.bottomMargin: 20
+                                        anchors.bottomMargin: win.vizMode === 0 ? 52 : 20
                                         implicitWidth: idleHintRow.implicitWidth + 24
                                         implicitHeight: 34
                                         radius: height / 2
@@ -1133,7 +1171,7 @@ ApplicationWindow {
                                                 text: qsTr("Play audio to visualize live, or try Demo Wave")
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 font.family: win.sansFont
-                                                font.pixelSize: 11
+                                                font.pixelSize: win.fs(11)
                                                 color: pal.textSecondary
                                             }
 
@@ -1142,30 +1180,24 @@ ApplicationWindow {
                                                 shortcutHint: "D"
                                                 clickable: true
                                                 active: true
+                                                studioPalette: pal
                                                 primaryColor: pal.secondary
-                                                surfaceColor: pal.panelFill
-                                                borderColor: pal.borderSubtle
-                                                glassTopColor: pal.glassTop
-                                                textColor: pal.fg
-                                                mutedColor: pal.muted
-                                                cornerRadius: pal.pillRadius
                                                 sansFont: win.sansFont
                                                 monoFont: win.monoFont
-                                                fontSize: 10
+                                                fontSize: win.fs(10)
                                                 horizontalPadding: 9
                                                 verticalPadding: 3
-                                                onClicked: if (analyzer) analyzer.setDemoMode(true)
+                                                onClicked: if (win.audioAnalyzer) win.audioAnalyzer.setDemoMode(true)
                                             }
                                         }
                                     }
 
-                                    // Mode 2: Real 32,768-tap L/R FIR Curve + Live Translucent RTA
+                                    // Mode 4: Static-Cached 32,768-tap L/R FIR Curve layered cleanly over GPU Live RTA!
                                     ColumnLayout {
                                         anchors.fill: parent
-                                        visible: win.vizMode === 2
+                                        visible: win.vizMode === 4
                                         spacing: 0
 
-                                        // Clean integrated translucent FIR header bar
                                         Item {
                                             Layout.fillWidth: true
                                             Layout.fillHeight: false
@@ -1191,7 +1223,7 @@ ApplicationWindow {
                                                 Text {
                                                     text: qsTr("Acoustic Response & L/R Calibration")
                                                     font.family: win.sansFont
-                                                    font.pixelSize: 11
+                                                    font.pixelSize: win.fs(11)
                                                     font.weight: Font.Medium
                                                     color: pal.textSecondary
                                                     elide: Text.ElideRight
@@ -1206,13 +1238,7 @@ ApplicationWindow {
                                                     fontSize: 10
                                                     horizontalPadding: 9
                                                     verticalPadding: 3
-                                                    primaryColor: pal.primary
-                                                    surfaceColor: pal.panelFill
-                                                    borderColor: pal.borderSubtle
-                                                    glassTopColor: pal.glassTop
-                                                    textColor: pal.fg
-                                                    mutedColor: pal.muted
-                                                    cornerRadius: pal.pillRadius
+                                                    studioPalette: pal
                                                     sansFont: win.sansFont
                                                     monoFont: win.monoFont
                                                 }
@@ -1225,13 +1251,8 @@ ApplicationWindow {
                                                     fontSize: 10
                                                     horizontalPadding: 9
                                                     verticalPadding: 3
+                                                    studioPalette: pal
                                                     primaryColor: pal.secondary
-                                                    surfaceColor: pal.panelFill
-                                                    borderColor: pal.borderSubtle
-                                                    glassTopColor: pal.glassTop
-                                                    textColor: pal.fg
-                                                    mutedColor: pal.textSecondary
-                                                    cornerRadius: pal.pillRadius
                                                     sansFont: win.sansFont
                                                     monoFont: win.monoFont
                                                     onClicked: win.showRightChannel = !win.showRightChannel
@@ -1239,19 +1260,12 @@ ApplicationWindow {
 
                                                 StudioStatusPill {
                                                     text: qsTr("Crossover")
-                                                    monospace: false
                                                     clickable: true
                                                     active: win.showCrossover
                                                     fontSize: 10
                                                     horizontalPadding: 10
                                                     verticalPadding: 3
-                                                    primaryColor: pal.primary
-                                                    surfaceColor: pal.panelFill
-                                                    borderColor: pal.borderSubtle
-                                                    glassTopColor: pal.glassTop
-                                                    textColor: pal.fg
-                                                    mutedColor: pal.textSecondary
-                                                    cornerRadius: pal.pillRadius
+                                                    studioPalette: pal
                                                     sansFont: win.sansFont
                                                     monoFont: win.monoFont
                                                     onClicked: win.showCrossover = !win.showCrossover
@@ -1259,96 +1273,79 @@ ApplicationWindow {
                                             }
                                         }
 
-                                        FirCurveItem {
-                                            id: firCurve
+                                        Item {
                                             Layout.fillWidth: true
                                             Layout.fillHeight: true
-                                            source: analyzer
-                                            profileId: backend ? backend.activeProfile : "studio-deep"
-                                            bassDepth: backend ? backend.bassDepth : 1.0
-                                            physicalBassHz: backend ? backend.physicalBassHz : 82.0
-                                            warmthBody: backend ? backend.warmthBody : 1.0
-                                            spatialXtc: backend ? backend.spatialXtc : 0.28
-                                            stageDepth: backend ? backend.stageDepth : 0.85
-                                            driveDb: backend ? backend.driveDb : 7.0
-                                            ceilingDbfs: backend ? backend.ceilingDbfs : -0.8
-                                            bypassed: backend ? backend.bypassed : false
-                                            showCrossover: win.showCrossover
-                                            showRightChannel: win.showRightChannel
-                                            accentColor: pal.primary
-                                            secondaryColor: pal.secondary
-                                            gridColor: pal.grid
-                                            textColor: pal.fg
-                                            surfaceColor: pal.panelWell
-                                            radius: pal.controlRadius
-                                        }
-                                    }
 
-                                    // Mode 3: Interactive Sculptural 2.5D XPS 17 Soundstage
-                                    StudioSoundstage {
-                                        id: soundstageView
-                                        anchors.fill: parent
-                                        visible: win.vizMode === 3
-                                        spatialXtc: backend ? backend.spatialXtc : 0.28
-                                        stageDepth: backend ? backend.stageDepth : 0.85
-                                        bassDepth: backend ? backend.bassDepth : 1.0
-                                        warmthBody: backend ? backend.warmthBody : 1.0
-                                        excursionGuard: backend ? backend.excursionGuard : true
-                                        bypassed: backend ? backend.bypassed : false
-                                        bassEnergy: win.liveBassEnergy
-                                        midEnergy: win.liveMidEnergy
-                                        stereoWidth: analyzer ? analyzer.stereoWidth : 0.0
-                                        profileLabel: backend ? backend.activeProfileLabel : ""
-                                        defaultSpatialXtc: backend ? backend.defaultValueFor("spatialXtc") : 0.28
-                                        defaultStageDepth: backend ? backend.defaultValueFor("stageDepth") : 0.85
-                                        interactive: win.controlsEditable
-                                        animate: !win.qaStaticRender
-                                        animationPhase: win.qaStagePhase
-                                        primaryColor: pal.primary
-                                        secondaryColor: pal.secondary
-                                        highlightColor: pal.highlight
-                                        gridColor: pal.grid
-                                        textColor: pal.fg
-                                        mutedColor: pal.textSecondary
-                                        surfaceColor: pal.panelWell
-                                        borderColor: "transparent"
-                                        guardColor: win.studioOkDot
-                                        radius: pal.controlRadius
-                                        sansFont: win.sansFont
-                                        monoFont: win.monoFont
-                                        onSpatialXtcMoved: function(newValue) {
-                                            if (backend && win.controlsEditable)
-                                                backend.spatialXtc = newValue
-                                        }
-                                        onStageDepthMoved: function(newValue) {
-                                            if (backend && win.controlsEditable)
-                                                backend.stageDepth = newValue
+                                            // Zero-CPU GPU Live RTA curtain behind static-cached FIR curves
+                                            StudioGpuViz {
+                                                anchors.fill: parent
+                                                visible: win.vizMode === 4
+                                                active: visible
+                                                source: win.audioAnalyzer
+                                                studioPalette: pal
+                                                mode: 3
+                                                alignToFirPlot: true
+                                                bassDepth: backend ? backend.bassDepth : 1.0
+                                                spatialXtc: backend ? backend.spatialXtc : 0.28
+                                                bypassed: backend ? backend.bypassed : false
+                                                phase: win.qaStagePhase
+                                                monoFont: win.monoFont
+                                            }
+
+                                            FirCurveItem {
+                                                id: firCurve
+                                                anchors.fill: parent
+                                                source: win.audioAnalyzer
+                                                transparentBackground: true
+                                                showGridLines: pal.showGridLines
+                                                profileId: backend ? backend.activeProfile : "studio-deep"
+                                                bassDepth: backend ? backend.bassDepth : 1.0
+                                                physicalBassHz: backend ? backend.physicalBassHz : 82.0
+                                                warmthBody: backend ? backend.warmthBody : 1.0
+                                                spatialXtc: backend ? backend.spatialXtc : 0.28
+                                                stageDepth: backend ? backend.stageDepth : 0.85
+                                                driveDb: backend ? backend.driveDb : 7.0
+                                                ceilingDbfs: backend ? backend.ceilingDbfs : -0.8
+                                                bypassed: backend ? backend.bypassed : false
+                                                showCrossover: win.showCrossover
+                                                showRightChannel: win.showRightChannel
+                                                accentColor: pal.vizLow
+                                                secondaryColor: pal.vizMid
+                                                gridColor: pal.grid
+                                                textColor: pal.fg
+                                                surfaceColor: pal.vizWell
+                                                radius: pal.controlRadius
+                                            }
                                         }
                                     }
                                 }
 
-                                // Sleek 30-Segment OLED Stereo Peak Meters (L / R)
+                                // Hardware-Accelerated GLSL Shader 32-Segment OLED Stereo Peak Meters (Zero Canvas!)
                                 StudioMeter {
                                     Layout.preferredWidth: 52
                                     Layout.fillHeight: true
+                                    studioPalette: pal
                                     levelLeft: win.liveLevelLeft
                                     levelRight: win.liveLevelRight
-                                    peakLeft: analyzer ? analyzer.peakLeft : 0.0
-                                    peakRight: analyzer ? analyzer.peakRight : 0.0
+                                    peakLeft: win.audioAnalyzer ? win.audioAnalyzer.peakLeft : 0.0
+                                    peakRight: win.audioAnalyzer ? win.audioAnalyzer.peakRight : 0.0
                                     bypassed: backend ? backend.bypassed : false
                                     muted: backend ? backend.speakerMuted : false
-                                    primaryColor: pal.primary
-                                    secondaryColor: pal.secondary
-                                    highlightColor: pal.highlight
+                                    glowIntensity: pal.glowIntensity
+                                    showMeterReadouts: pal.showMeterReadouts
+                                    primaryColor: pal.vizLow
+                                    secondaryColor: pal.vizMid
+                                    highlightColor: pal.vizHigh
                                     warnColor: pal.warn
                                     dangerColor: pal.danger
-                                    surfaceColor: pal.panelWell
+                                    surfaceColor: pal.vizWell
                                     borderColor: pal.borderSubtle
                                     textColor: pal.fg
                                     mutedColor: pal.muted
                                     cornerRadius: pal.controlRadius
                                     monoFont: win.monoFont
-                                    segmentCount: 30
+                                    segmentCount: 32
                                 }
                             }
                         }
@@ -1367,6 +1364,7 @@ ApplicationWindow {
                         clip: true
 
                         Rectangle {
+                            visible: win.showGlassSheen
                             anchors.top: parent.top
                             anchors.topMargin: 1
                             anchors.left: parent.left
@@ -1383,7 +1381,7 @@ ApplicationWindow {
                             anchors.rightMargin: 16
                             spacing: 14
 
-                            // Circular Smoked-Glass Mute Toggle (Shortcut M)
+                            // Circular Pure-GPU Mute Toggle (Shortcut M — ZERO Canvas!)
                             Rectangle {
                                 id: muteBtn
                                 Layout.preferredWidth: 36
@@ -1395,60 +1393,66 @@ ApplicationWindow {
                                 border.width: 1
                                 border.color: backend && backend.speakerMuted
                                               ? pal.danger
-                                              : (muteMouse.containsMouse ? Qt.rgba(1.0, 1.0, 1.0, 0.24) : pal.borderSubtle)
+                                              : (muteMouse.containsMouse ? Qt.rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.28) : pal.borderSubtle)
 
-                                Behavior on color { ColorAnimation { duration: 120 } }
-                                Behavior on border.color { ColorAnimation { duration: 120 } }
-
-                                Canvas {
-                                    id: speakerIconCanvas
+                                // Pure GPU CurveRenderer vector speaker glyph
+                                Shape {
+                                    id: speakerIconShape
                                     anchors.centerIn: parent
                                     width: 18
                                     height: 18
-                                    antialiasing: true
-                                    property bool isMuted: backend ? backend.speakerMuted : false
-                                    property color strokeColor: isMuted ? pal.danger : pal.fg
-                                    property color accentStroke: pal.primary
-                                    onIsMutedChanged: requestPaint()
-                                    onStrokeColorChanged: requestPaint()
-                                    onAccentStrokeChanged: requestPaint()
-                                    Component.onCompleted: requestPaint()
+                                    preferredRendererType: Shape.CurveRenderer
+                                    readonly property bool isMuted: backend ? backend.speakerMuted : false
+                                    readonly property color bodyCol: isMuted ? pal.danger : pal.fg
 
-                                    onPaint: {
-                                        var ctx = getContext("2d")
-                                        ctx.reset()
-                                        ctx.clearRect(0, 0, width, height)
-                                        ctx.strokeStyle = strokeColor
-                                        ctx.fillStyle = strokeColor
-                                        ctx.lineWidth = 1.6
-                                        ctx.lineCap = "round"
-                                        ctx.lineJoin = "round"
+                                    ShapePath {
+                                        strokeWidth: 0
+                                        strokeColor: "transparent"
+                                        fillColor: speakerIconShape.bodyCol
+                                        startX: 2.5; startY: 6.5
+                                        PathLine { x: 5.8; y: 6.5 }
+                                        PathLine { x: 9.5; y: 3.5 }
+                                        PathLine { x: 9.5; y: 14.5 }
+                                        PathLine { x: 5.8; y: 11.5 }
+                                        PathLine { x: 2.5; y: 11.5 }
+                                        PathLine { x: 2.5; y: 6.5 }
+                                    }
 
-                                        ctx.beginPath()
-                                        ctx.moveTo(2.5, 6.5)
-                                        ctx.lineTo(5.8, 6.5)
-                                        ctx.lineTo(9.5, 3.5)
-                                        ctx.lineTo(9.5, 14.5)
-                                        ctx.lineTo(5.8, 11.5)
-                                        ctx.lineTo(2.5, 11.5)
-                                        ctx.closePath()
-                                        ctx.fill()
+                                    // Muted X cross
+                                    ShapePath {
+                                        strokeColor: speakerIconShape.isMuted ? pal.danger : "transparent"
+                                        strokeWidth: 1.65
+                                        capStyle: ShapePath.RoundCap
+                                        fillColor: "transparent"
+                                        startX: 12.2; startY: 6.2
+                                        PathLine { x: 16.2; y: 11.8 }
+                                        PathMove { x: 16.2; y: 6.2 }
+                                        PathLine { x: 12.2; y: 11.8 }
+                                    }
 
-                                        if (isMuted) {
-                                            ctx.beginPath()
-                                            ctx.moveTo(12.2, 6.2)
-                                            ctx.lineTo(16.2, 11.8)
-                                            ctx.moveTo(16.2, 6.2)
-                                            ctx.lineTo(12.2, 11.8)
-                                            ctx.stroke()
-                                        } else {
-                                            ctx.strokeStyle = accentStroke
-                                            ctx.beginPath()
-                                            ctx.arc(9.8, 9.0, 3.2, -0.75, 0.75)
-                                            ctx.stroke()
-                                            ctx.beginPath()
-                                            ctx.arc(9.8, 9.0, 5.8, -0.78, 0.78)
-                                            ctx.stroke()
+                                    // Inner sound wave arc (when unmuted)
+                                    ShapePath {
+                                        strokeColor: speakerIconShape.isMuted ? "transparent" : pal.primary
+                                        strokeWidth: 1.55
+                                        capStyle: ShapePath.RoundCap
+                                        fillColor: "transparent"
+                                        PathAngleArc {
+                                            centerX: 9.8; centerY: 9.0
+                                            radiusX: 3.3; radiusY: 3.3
+                                            startAngle: -43; sweepAngle: 86
+                                        }
+                                    }
+
+                                    // Outer sound wave arc (when unmuted)
+                                    ShapePath {
+                                        strokeColor: speakerIconShape.isMuted ? "transparent" : pal.primary
+                                        strokeWidth: 1.55
+                                        capStyle: ShapePath.RoundCap
+                                        fillColor: "transparent"
+                                        PathAngleArc {
+                                            centerX: 9.8; centerY: 9.0
+                                            radiusX: 5.9; radiusY: 5.9
+                                            startAngle: -45; sweepAngle: 90
                                         }
                                     }
                                 }
@@ -1469,14 +1473,14 @@ ApplicationWindow {
                                 Text {
                                     text: qsTr("Speakers")
                                     font.family: win.sansFont
-                                    font.pixelSize: 12
+                                    font.pixelSize: win.fs(12)
                                     font.weight: Font.DemiBold
                                     color: pal.fg
                                 }
                                 Text {
                                     text: backend && backend.speakerMuted ? qsTr("Muted") : qsTr("Master out")
                                     font.family: win.sansFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: win.fs(10)
                                     color: backend && backend.speakerMuted ? pal.danger : pal.muted
                                 }
                             }
@@ -1490,13 +1494,7 @@ ApplicationWindow {
                                 defaultValue: 55
                                 value: backend ? backend.speakerVolume : 55
                                 muted: backend ? backend.speakerMuted : false
-                                accentColor: pal.primary
-                                secondaryColor: pal.secondary
-                                surfaceColor: pal.panelWell
-                                borderColor: pal.borderSubtle
-                                textColor: pal.fg
-                                mutedColor: pal.muted
-                                cornerRadius: pal.pillRadius
+                                studioPalette: pal
                                 sansFont: win.sansFont
                                 monoFont: win.monoFont
                                 onMoved: function(newValue) {
@@ -1505,7 +1503,6 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Bold tabular monospace percentage & dB readout
                             ColumnLayout {
                                 spacing: 1
                                 Layout.minimumWidth: 112
@@ -1520,7 +1517,7 @@ ApplicationWindow {
                                                 : win.fmtDb(backend.speakerVolumeDb, 1, false)))
                                           : "55% · -15.6 dB"
                                     font.family: win.monoFont
-                                    font.pixelSize: 13
+                                    font.pixelSize: win.fs(13)
                                     font.weight: Font.DemiBold
                                     color: backend && backend.speakerMuted ? pal.danger : pal.fg
                                 }
@@ -1529,7 +1526,7 @@ ApplicationWindow {
                                     Layout.alignment: Qt.AlignRight
                                     text: qsTr("Press M to mute")
                                     font.family: win.sansFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: win.fs(9)
                                     color: pal.muted
                                 }
                             }
@@ -1549,6 +1546,7 @@ ApplicationWindow {
                         clip: true
 
                         Rectangle {
+                            visible: win.showGlassSheen
                             anchors.top: parent.top
                             anchors.topMargin: 1
                             anchors.left: parent.left
@@ -1565,11 +1563,10 @@ ApplicationWindow {
                             anchors.rightMargin: 16
                             spacing: 9
 
-                            // Engine telemetry
                             Text {
                                 text: "32k L/R FIR · " + win.fmtNum(backend ? backend.latencyMs : 14.3, 1) + " ms"
                                 font.family: win.monoFont
-                                font.pixelSize: 11
+                                font.pixelSize: win.fs(11)
                                 font.weight: Font.Medium
                                 color: pal.fg
                                 elide: Text.ElideRight
@@ -1583,12 +1580,11 @@ ApplicationWindow {
                                 opacity: 0.55
                             }
 
-                            // Pipeline telemetry (preserving live CLDR plural Xruns)
                             Text {
                                 text: "S24_32LE · Q" + (backend ? backend.resampleQuality : 14) + " · "
                                       + qsTr("%n Xruns", "", backend ? backend.xrunCount : 0)
                                 font.family: win.monoFont
-                                font.pixelSize: 11
+                                font.pixelSize: win.fs(11)
                                 color: backend && backend.xrunCount > 0 ? pal.warn : pal.textSecondary
                                 elide: Text.ElideRight
                                 Layout.fillWidth: win.width < 1020
@@ -1603,12 +1599,11 @@ ApplicationWindow {
                                 opacity: 0.55
                             }
 
-                            // Amplifier driver version
                             Text {
                                 visible: win.width >= 1020
                                 text: backend ? String(backend.driverVersion).split(" · ")[0] : "RT1316"
                                 font.family: win.monoFont
-                                font.pixelSize: 11
+                                font.pixelSize: win.fs(11)
                                 color: pal.textSecondary
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
@@ -1619,7 +1614,6 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                             }
 
-                            // Live Protection status indicator with luminous green LED orb
                             RowLayout {
                                 spacing: 7
                                 Layout.alignment: Qt.AlignVCenter
@@ -1631,9 +1625,7 @@ ApplicationWindow {
 
                                     Rectangle {
                                         anchors.centerIn: parent
-                                        width: 12
-                                        height: 12
-                                        radius: 6
+                                        width: 12; height: 12; radius: 6
                                         color: backend && backend.excursionGuard
                                                ? Qt.rgba(win.studioOkDot.r, win.studioOkDot.g, win.studioOkDot.b, 0.30)
                                                : Qt.rgba(pal.warn.r, pal.warn.g, pal.warn.b, 0.30)
@@ -1641,9 +1633,7 @@ ApplicationWindow {
 
                                     Rectangle {
                                         anchors.centerIn: parent
-                                        width: 6
-                                        height: 6
-                                        radius: 3
+                                        width: 6; height: 6; radius: 3
                                         color: backend && backend.excursionGuard ? win.studioOkDot : pal.warn
                                     }
                                 }
@@ -1653,7 +1643,7 @@ ApplicationWindow {
                                           ? qsTr("Cone Guard On")
                                           : qsTr("Cone Guard Off")
                                     font.family: win.sansFont
-                                    font.pixelSize: 11
+                                    font.pixelSize: win.fs(11)
                                     font.weight: Font.DemiBold
                                     color: backend && backend.excursionGuard ? pal.fg : pal.warn
                                 }
@@ -1663,21 +1653,23 @@ ApplicationWindow {
                 }
 
                 // -------------------------------------------------------------
-                // RIGHT MASTERING CONSOLE (~41%): Cohesive Smoked-Glass Rack
+                // MASTERING CONSOLE (~41%, Right or Left via panelPosition!)
+                // 4 Segmented Pill Tabs: Tuning | Apps | Presets | Style
                 // -------------------------------------------------------------
                 Rectangle {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredWidth: Math.round((mirroredRoot.width - 52) * 0.41)
-                    Layout.minimumWidth: 360
+                    id: consolePane
+                    x: workspaceArea.consoleOnLeft ? 0 : (workspaceArea.stageW + win.paneGap)
+                    y: 0
+                    width: workspaceArea.consoleW
+                    height: workspaceArea.height
                     radius: pal.cardRadius
                     color: pal.panelFill
                     border.width: 1
                     border.color: pal.borderSubtle
                     clip: true
 
-                    // Soft upper liquid-glass sheen
                     Rectangle {
+                        visible: win.showGlassSheen
                         anchors.top: parent.top
                         anchors.left: parent.left
                         anchors.right: parent.right
@@ -1688,8 +1680,8 @@ ApplicationWindow {
                         }
                     }
 
-                    // Specular top edge hairline
                     Rectangle {
+                        visible: win.showGlassSheen
                         anchors.top: parent.top
                         anchors.topMargin: 1
                         anchors.left: parent.left
@@ -1702,13 +1694,13 @@ ApplicationWindow {
 
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 16
-                        anchors.rightMargin: 16
-                        anchors.topMargin: 14
-                        anchors.bottomMargin: 14
-                        spacing: 12
+                        anchors.leftMargin: win.innerPad + 2
+                        anchors.rightMargin: win.innerPad + 2
+                        anchors.topMargin: win.innerPad
+                        anchors.bottomMargin: win.innerPad
+                        spacing: win.gapUnit
 
-                        // Sleek Pill Segmented Tab Bar with Animated Sliding Accent Pill
+                        // 4-Tab Segmented Pill Bar: Tuning | Apps | Presets | Style
                         Rectangle {
                             id: rackTabBar
                             Layout.fillWidth: true
@@ -1719,8 +1711,8 @@ ApplicationWindow {
                             border.color: pal.borderSubtle
                             clip: true
 
-                            // Top glass specular hairline
                             Rectangle {
+                                visible: win.showGlassSheen
                                 anchors.top: parent.top
                                 anchors.topMargin: 1
                                 anchors.left: parent.left
@@ -1731,7 +1723,6 @@ ApplicationWindow {
                                 color: pal.glassTop
                             }
 
-                            // Smoothly sliding luminous active tab pill
                             Rectangle {
                                 id: tabActivePill
                                 readonly property Item targetTab: (tabRepeater.count > win.activeTab && win.activeTab >= 0)
@@ -1749,21 +1740,19 @@ ApplicationWindow {
 
                                 Behavior on x {
                                     enabled: !win.qaStaticRender
-                                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                    NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
                                 }
                                 Behavior on width {
                                     enabled: !win.qaStaticRender
-                                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                    NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
                                 }
 
-                                // Soft luminous accent wash inside active pill
                                 Rectangle {
                                     anchors.fill: parent
                                     radius: parent.radius
                                     color: pal.accentWash
                                 }
 
-                                // Fine jewel crown filament along top of active tab pill
                                 Rectangle {
                                     anchors.top: parent.top
                                     anchors.topMargin: 1
@@ -1786,14 +1775,15 @@ ApplicationWindow {
                                 id: tabRow
                                 anchors.fill: parent
                                 anchors.margins: 3
-                                spacing: 3
+                                spacing: 2
 
                                 Repeater {
                                     id: tabRepeater
                                     model: [
                                         { idx: 0, label: qsTr("Tuning") },
                                         { idx: 1, label: qsTr("Apps") },
-                                        { idx: 2, label: qsTr("Presets & System") }
+                                        { idx: 2, label: qsTr("Presets") },
+                                        { idx: 3, label: qsTr("Style") }
                                     ]
 
                                     delegate: Item {
@@ -1803,37 +1793,34 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         Layout.fillHeight: true
 
-                                        // Subtle hover pill wash on inactive tabs
                                         Rectangle {
                                             visible: !tabBtn.selected && tabMouse.containsMouse
                                             anchors.fill: parent
                                             radius: height / 2
-                                            color: Qt.rgba(1.0, 1.0, 1.0, 0.06)
+                                            color: Qt.rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.06)
                                         }
 
                                         Row {
                                             anchors.centerIn: parent
-                                            spacing: 6
+                                            spacing: 5
 
                                             Text {
                                                 text: tabBtn.modelData.label
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 font.family: win.sansFont
-                                                font.pixelSize: 11
+                                                font.pixelSize: win.fs(11)
                                                 font.weight: tabBtn.selected ? Font.DemiBold : Font.Medium
                                                 color: tabBtn.selected
                                                        ? pal.fg
                                                        : (tabMouse.containsMouse ? pal.fg : pal.textSecondary)
-                                                Behavior on color { ColorAnimation { duration: 110 } }
                                             }
 
-                                            // Live active app counter badge pill
                                             Rectangle {
                                                 visible: tabBtn.modelData.idx === 1 && backend && backend.appStreams.length > 0
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                implicitWidth: Math.max(18, appCountText.implicitWidth + 10)
-                                                implicitHeight: 16
-                                                radius: 8
+                                                implicitWidth: Math.max(16, appCountText.implicitWidth + 8)
+                                                implicitHeight: 15
+                                                radius: 7.5
                                                 color: pal.accentWashStrong
                                                 border.width: 1
                                                 border.color: Qt.rgba(pal.primary.r, pal.primary.g, pal.primary.b, 0.40)
@@ -1867,7 +1854,7 @@ ApplicationWindow {
                         }
 
                         // =====================================================
-                        // TAB 0: TUNING (Sculptural 80px Knobs + Glass Faders)
+                        // TAB 0: TUNING (Pure-GPU 80px Knobs + Optimistic Faders)
                         // =====================================================
                         Flickable {
                             visible: win.activeTab === 0
@@ -1883,7 +1870,6 @@ ApplicationWindow {
                                 width: parent.width
                                 spacing: 6
 
-                                // Contextual notice when Bypassed or on a Legacy profile
                                 Rectangle {
                                     visible: !win.controlsEditable
                                     Layout.fillWidth: true
@@ -1903,19 +1889,19 @@ ApplicationWindow {
                                               ? qsTr("DSP is bypassed — press Space to resume live tuning")
                                               : qsTr("Select a Studio profile (1–4) to adjust live DSP knobs")
                                         font.family: win.sansFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         color: pal.fg
                                     }
                                 }
 
-                                // --- Group 1: BASS & WARMTH (3 Flagship 80px Rotary Knobs) ---
+                                // --- Group 1: BASS & WARMTH ---
                                 RowLayout {
                                     Layout.fillWidth: true
 
                                     Text {
                                         text: qsTr("BASS & WARMTH")
                                         font.family: win.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         font.weight: Font.DemiBold
                                         font.letterSpacing: 1.1
                                         color: pal.muted
@@ -1926,7 +1912,7 @@ ApplicationWindow {
                                     Text {
                                         text: qsTr("Double-click to reset")
                                         font.family: win.sansFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         color: pal.muted
                                         opacity: 0.78
                                     }
@@ -1938,7 +1924,7 @@ ApplicationWindow {
 
                                     StudioKnob {
                                         Layout.fillWidth: true
-                                        dialSize: 80
+                                        dialSize: win.knobDiameter
                                         label: qsTr("Bass Depth")
                                         subtitle: qsTr("Low-end weight")
                                         from: 0.0
@@ -1949,13 +1935,7 @@ ApplicationWindow {
                                         displayValue: win.fmtPercent(value)
                                         enabled: win.controlsEditable
                                         animateTransitions: !win.qaStaticRender
-                                        accentColor: pal.primary
-                                        secondaryColor: pal.secondary
-                                        highlightColor: pal.highlight
-                                        surfaceColor: pal.surfaceElevated
-                                        borderColor: pal.border
-                                        textColor: pal.fg
-                                        mutedColor: pal.muted
+                                        studioPalette: pal
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onMoved: function(newValue) { if (backend) backend.bassDepth = newValue }
@@ -1963,7 +1943,7 @@ ApplicationWindow {
 
                                     StudioKnob {
                                         Layout.fillWidth: true
-                                        dialSize: 80
+                                        dialSize: win.knobDiameter
                                         label: qsTr("Low-End Reach")
                                         subtitle: qsTr("Woofer floor")
                                         from: 65.0
@@ -1974,13 +1954,7 @@ ApplicationWindow {
                                         displayValue: win.fmtHz(value)
                                         enabled: win.controlsEditable
                                         animateTransitions: !win.qaStaticRender
-                                        accentColor: pal.primary
-                                        secondaryColor: pal.secondary
-                                        highlightColor: pal.highlight
-                                        surfaceColor: pal.surfaceElevated
-                                        borderColor: pal.border
-                                        textColor: pal.fg
-                                        mutedColor: pal.muted
+                                        studioPalette: pal
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onMoved: function(newValue) { if (backend) backend.physicalBassHz = newValue }
@@ -1988,7 +1962,7 @@ ApplicationWindow {
 
                                     StudioKnob {
                                         Layout.fillWidth: true
-                                        dialSize: 80
+                                        dialSize: win.knobDiameter
                                         label: qsTr("Warmth & Body")
                                         subtitle: qsTr("Richness & fullness")
                                         from: 0.0
@@ -1999,13 +1973,7 @@ ApplicationWindow {
                                         displayValue: win.fmtPercent(value)
                                         enabled: win.controlsEditable
                                         animateTransitions: !win.qaStaticRender
-                                        accentColor: pal.primary
-                                        secondaryColor: pal.secondary
-                                        highlightColor: pal.highlight
-                                        surfaceColor: pal.surfaceElevated
-                                        borderColor: pal.border
-                                        textColor: pal.fg
-                                        mutedColor: pal.muted
+                                        studioPalette: pal
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onMoved: function(newValue) { if (backend) backend.warmthBody = newValue }
@@ -2020,14 +1988,14 @@ ApplicationWindow {
                                     color: pal.grid
                                 }
 
-                                // --- Group 2: SOUNDSTAGE (2 Symmetrically Centered 80px Knobs) ---
+                                // --- Group 2: SOUNDSTAGE ---
                                 RowLayout {
                                     Layout.fillWidth: true
 
                                     Text {
                                         text: qsTr("SOUNDSTAGE")
                                         font.family: win.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         font.weight: Font.DemiBold
                                         font.letterSpacing: 1.1
                                         color: pal.muted
@@ -2038,20 +2006,15 @@ ApplicationWindow {
                                     StudioStatusPill {
                                         text: qsTr("Sculpt in 3D")
                                         clickable: true
-                                        active: win.vizMode === 3
-                                        fontSize: 10
+                                        active: win.vizMode === 1
+                                        fontSize: win.fs(10)
                                         horizontalPadding: 11
                                         verticalPadding: 4
+                                        studioPalette: pal
                                         primaryColor: pal.secondary
-                                        surfaceColor: pal.panelElevated
-                                        borderColor: pal.borderSubtle
-                                        glassTopColor: pal.glassTop
-                                        textColor: pal.fg
-                                        mutedColor: pal.textSecondary
-                                        cornerRadius: pal.pillRadius
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
-                                        onClicked: win.setVizMode(3)
+                                        onClicked: win.setVizMode(1)
                                     }
                                 }
 
@@ -2066,7 +2029,7 @@ ApplicationWindow {
 
                                     StudioKnob {
                                         Layout.fillWidth: true
-                                        dialSize: 80
+                                        dialSize: win.knobDiameter
                                         label: qsTr("3D Width (XTC)")
                                         subtitle: qsTr("Wide stereo hologram")
                                         from: 0.0
@@ -2077,13 +2040,9 @@ ApplicationWindow {
                                         displayValue: win.fmtPercent(value)
                                         enabled: win.controlsEditable
                                         animateTransitions: !win.qaStaticRender
+                                        studioPalette: pal
                                         accentColor: pal.secondary
                                         secondaryColor: pal.highlight
-                                        highlightColor: pal.highlight
-                                        surfaceColor: pal.surfaceElevated
-                                        borderColor: pal.border
-                                        textColor: pal.fg
-                                        mutedColor: pal.muted
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onMoved: function(newValue) { if (backend) backend.spatialXtc = newValue }
@@ -2091,7 +2050,7 @@ ApplicationWindow {
 
                                     StudioKnob {
                                         Layout.fillWidth: true
-                                        dialSize: 80
+                                        dialSize: win.knobDiameter
                                         label: qsTr("Room Depth")
                                         subtitle: qsTr("Front-to-back space")
                                         from: 0.0
@@ -2102,13 +2061,9 @@ ApplicationWindow {
                                         displayValue: win.fmtPercent(value)
                                         enabled: win.controlsEditable
                                         animateTransitions: !win.qaStaticRender
+                                        studioPalette: pal
                                         accentColor: pal.secondary
                                         secondaryColor: pal.highlight
-                                        highlightColor: pal.highlight
-                                        surfaceColor: pal.surfaceElevated
-                                        borderColor: pal.border
-                                        textColor: pal.fg
-                                        mutedColor: pal.muted
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onMoved: function(newValue) { if (backend) backend.stageDepth = newValue }
@@ -2132,7 +2087,7 @@ ApplicationWindow {
                                 Text {
                                     text: qsTr("DYNAMICS & PROTECTION")
                                     font.family: win.monoFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: win.fs(10)
                                     font.weight: Font.DemiBold
                                     font.letterSpacing: 1.1
                                     color: pal.muted
@@ -2149,13 +2104,7 @@ ApplicationWindow {
                                     defaultValue: backend ? backend.defaultValueFor("driveDb") : 7.0
                                     displayValue: win.fmtDb(value, 1, true)
                                     enabled: win.controlsEditable
-                                    accentColor: pal.primary
-                                    secondaryColor: pal.secondary
-                                    surfaceColor: pal.panelWell
-                                    borderColor: pal.borderSubtle
-                                    textColor: pal.fg
-                                    mutedColor: pal.muted
-                                    cornerRadius: pal.pillRadius
+                                    studioPalette: pal
                                     sansFont: win.sansFont
                                     monoFont: win.monoFont
                                     onMoved: function(newValue) { if (backend) backend.driveDb = newValue }
@@ -2172,19 +2121,14 @@ ApplicationWindow {
                                     defaultValue: backend ? backend.defaultValueFor("ceilingDbfs") : -0.8
                                     displayValue: win.fmtDbfs(value)
                                     enabled: win.controlsEditable
-                                    accentColor: pal.primary
+                                    studioPalette: pal
                                     secondaryColor: pal.highlight
-                                    surfaceColor: pal.panelWell
-                                    borderColor: pal.borderSubtle
-                                    textColor: pal.fg
-                                    mutedColor: pal.muted
-                                    cornerRadius: pal.pillRadius
                                     sansFont: win.sansFont
                                     monoFont: win.monoFont
                                     onMoved: function(newValue) { if (backend) backend.ceilingDbfs = newValue }
                                 }
 
-                                // Clean pill-styled Speaker Cone Guard row with custom glowing jewel switch
+                                // Speaker Cone Guard row with glowing jewel switch
                                 Rectangle {
                                     Layout.fillWidth: true
                                     implicitHeight: 44
@@ -2192,7 +2136,7 @@ ApplicationWindow {
                                     color: pal.panelWell
                                     border.width: 1
                                     border.color: backend && backend.excursionGuard
-                                                  ? Qt.rgba(pal.primary.r, pal.primary.g, pal.primary.b, 0.32)
+                                                  ? Qt.rgba(pal.primary.r, pal.primary.g, pal.primary.b, 0.34)
                                                   : pal.borderSubtle
                                     opacity: win.controlsEditable ? 1.0 : 0.45
 
@@ -2209,21 +2153,20 @@ ApplicationWindow {
                                             Text {
                                                 text: qsTr("Speaker Cone Guard")
                                                 font.family: win.sansFont
-                                                font.pixelSize: 12
+                                                font.pixelSize: win.fs(12)
                                                 font.weight: Font.Medium
                                                 color: pal.fg
                                             }
                                             Text {
                                                 text: qsTr("Protects woofers from over-excursion")
                                                 font.family: win.sansFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: win.fs(10)
                                                 color: pal.muted
                                                 elide: Text.ElideRight
                                                 Layout.fillWidth: true
                                             }
                                         }
 
-                                        // Custom glowing Liquid-Glass jewel toggle switch
                                         Item {
                                             id: guardSwitchWrap
                                             readonly property bool checked: backend ? backend.excursionGuard : true
@@ -2231,20 +2174,16 @@ ApplicationWindow {
                                             Layout.preferredHeight: 24
                                             Layout.alignment: Qt.AlignVCenter
 
-                                            // Soft luminous outer halo when active
                                             Rectangle {
-                                                visible: guardSwitchWrap.checked
+                                                visible: guardSwitchWrap.checked && pal.glowIntensity > 0.05
                                                 anchors.fill: parent
                                                 anchors.margins: -3
                                                 radius: 15
                                                 color: Qt.rgba(pal.primary.r, pal.primary.g, pal.primary.b,
-                                                               guardMouse.containsMouse ? 0.30 : 0.20)
-                                                Behavior on color { ColorAnimation { duration: 140 } }
+                                                               Math.min(0.40, (guardMouse.containsMouse ? 0.30 : 0.20) * pal.glowIntensity))
                                             }
 
-                                            // Sculpted switch track
                                             Rectangle {
-                                                id: guardTrack
                                                 anchors.fill: parent
                                                 radius: height / 2
                                                 color: guardSwitchWrap.checked ? pal.primary : pal.surface
@@ -2253,51 +2192,21 @@ ApplicationWindow {
                                                               ? Qt.rgba(1.0, 1.0, 1.0, 0.26)
                                                               : pal.borderSubtle
                                                 clip: true
-                                                Behavior on color { ColorAnimation { duration: 140 } }
 
-                                                // Jewel luminous gradient overlay when ON
                                                 Rectangle {
                                                     anchors.fill: parent
                                                     radius: parent.radius
                                                     opacity: guardSwitchWrap.checked ? 1.0 : 0.0
-                                                    Behavior on opacity { NumberAnimation { duration: 140 } }
                                                     gradient: Gradient {
                                                         orientation: Gradient.Horizontal
                                                         GradientStop { position: 0.0; color: pal.primary }
                                                         GradientStop { position: 1.0; color: pal.secondary }
                                                     }
                                                 }
-
-                                                // Subtle upper glass sheen inside track
-                                                Rectangle {
-                                                    anchors.top: parent.top
-                                                    anchors.left: parent.left
-                                                    anchors.right: parent.right
-                                                    height: parent.height * 0.45
-                                                    radius: parent.radius
-                                                    color: Qt.rgba(1.0, 1.0, 1.0, guardSwitchWrap.checked ? 0.16 : 0.05)
-                                                }
-                                            }
-
-                                            // Brushed pearl thumb with drop shadow
-                                            Rectangle {
-                                                width: 18
-                                                height: 18
-                                                radius: 9
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                anchors.verticalCenterOffset: 1
-                                                x: guardSwitchWrap.checked ? (parent.width - width - 3) : 3
-                                                color: Qt.rgba(0.0, 0.0, 0.0, 0.35)
-                                                Behavior on x {
-                                                    enabled: !win.qaStaticRender
-                                                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
-                                                }
                                             }
 
                                             Rectangle {
-                                                width: 18
-                                                height: 18
-                                                radius: 9
+                                                width: 18; height: 18; radius: 9
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 x: guardSwitchWrap.checked ? (parent.width - width - 3) : 3
                                                 color: guardSwitchWrap.checked ? "#F8FAFC" : pal.textSecondary
@@ -2307,9 +2216,8 @@ ApplicationWindow {
                                                               : Qt.rgba(1.0, 1.0, 1.0, 0.18)
                                                 Behavior on x {
                                                     enabled: !win.qaStaticRender
-                                                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                                    NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
                                                 }
-                                                Behavior on color { ColorAnimation { duration: 140 } }
                                             }
 
                                             MouseArea {
@@ -2350,7 +2258,7 @@ ApplicationWindow {
                                     Text {
                                         text: qsTr("ACTIVE AUDIO APPS")
                                         font.family: win.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         font.weight: Font.DemiBold
                                         font.letterSpacing: 1.1
                                         color: pal.muted
@@ -2358,7 +2266,7 @@ ApplicationWindow {
                                     Text {
                                         text: qsTr("Capped safely at 100% to prevent digital clipping")
                                         font.family: win.sansFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         color: pal.textSecondary
                                         elide: Text.ElideRight
                                         Layout.fillWidth: true
@@ -2368,20 +2276,13 @@ ApplicationWindow {
                                 StudioStatusPill {
                                     text: qsTr("Refresh")
                                     clickable: true
-                                    primaryColor: pal.primary
-                                    surfaceColor: pal.panelElevated
-                                    borderColor: pal.borderSubtle
-                                    glassTopColor: pal.glassTop
-                                    textColor: pal.fg
-                                    mutedColor: pal.textSecondary
-                                    cornerRadius: pal.pillRadius
+                                    studioPalette: pal
                                     sansFont: win.sansFont
                                     monoFont: win.monoFont
                                     onClicked: if (backend) backend.refreshAppStreams()
                                 }
                             }
 
-                            // Active app stream list
                             ListView {
                                 id: appListView
                                 visible: backend && backend.appStreams.length > 0
@@ -2391,7 +2292,6 @@ ApplicationWindow {
                                 spacing: 10
                                 model: backend ? backend.appStreams : []
 
-                                // Delegate is a full-width Item per omarchy-app ListView rule.
                                 delegate: Item {
                                     required property var modelData
                                     width: appListView.width
@@ -2406,17 +2306,6 @@ ApplicationWindow {
                                                       ? Qt.rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.45)
                                                       : pal.borderSubtle
                                         clip: true
-
-                                        Rectangle {
-                                            anchors.top: parent.top
-                                            anchors.topMargin: 1
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            anchors.leftMargin: pal.controlRadius
-                                            anchors.rightMargin: pal.controlRadius
-                                            height: 1
-                                            color: pal.glassTop
-                                        }
 
                                         ColumnLayout {
                                             anchors.fill: parent
@@ -2435,7 +2324,7 @@ ApplicationWindow {
                                                           ? modelData.appName
                                                           : qsTr("Audio Stream")
                                                     font.family: win.sansFont
-                                                    font.pixelSize: 13
+                                                    font.pixelSize: win.fs(13)
                                                     font.weight: Font.DemiBold
                                                     color: pal.fg
                                                     elide: Text.ElideRight
@@ -2446,7 +2335,7 @@ ApplicationWindow {
                                                     visible: modelData.name && modelData.name !== modelData.appName
                                                     text: modelData.name
                                                     font.family: win.sansFont
-                                                    font.pixelSize: 10
+                                                    font.pixelSize: win.fs(10)
                                                     color: pal.muted
                                                     elide: Text.ElideRight
                                                     Layout.maximumWidth: 150
@@ -2457,7 +2346,7 @@ ApplicationWindow {
                                                           ? qsTr("Muted")
                                                           : (win.fmtNum(modelData.volumePct, 0) + "%")
                                                     font.family: win.monoFont
-                                                    font.pixelSize: 12
+                                                    font.pixelSize: win.fs(12)
                                                     font.weight: Font.DemiBold
                                                     color: modelData.muted ? pal.danger : pal.primary
                                                 }
@@ -2471,16 +2360,11 @@ ApplicationWindow {
                                                     text: modelData.muted ? qsTr("Unmute") : qsTr("Mute")
                                                     clickable: true
                                                     active: modelData.muted
-                                                    fontSize: 10
+                                                    fontSize: win.fs(10)
                                                     horizontalPadding: 10
                                                     verticalPadding: 3
+                                                    studioPalette: pal
                                                     primaryColor: pal.danger
-                                                    surfaceColor: pal.panelElevated
-                                                    borderColor: pal.borderSubtle
-                                                    glassTopColor: pal.glassTop
-                                                    textColor: pal.fg
-                                                    mutedColor: pal.textSecondary
-                                                    cornerRadius: pal.pillRadius
                                                     sansFont: win.sansFont
                                                     monoFont: win.monoFont
                                                     onClicked: if (backend) backend.toggleAppMute(modelData.index)
@@ -2495,13 +2379,7 @@ ApplicationWindow {
                                                     defaultValue: 100
                                                     value: modelData.volumePct
                                                     muted: modelData.muted
-                                                    accentColor: pal.primary
-                                                    secondaryColor: pal.secondary
-                                                    surfaceColor: pal.panelFill
-                                                    borderColor: pal.borderSubtle
-                                                    textColor: pal.fg
-                                                    mutedColor: pal.muted
-                                                    cornerRadius: pal.pillRadius
+                                                    studioPalette: pal
                                                     sansFont: win.sansFont
                                                     monoFont: win.monoFont
                                                     onMoved: function(newValue) {
@@ -2515,7 +2393,6 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Clean empty state when no apps are playing
                             Item {
                                 visible: !backend || backend.appStreams.length === 0
                                 Layout.fillWidth: true
@@ -2541,7 +2418,7 @@ ApplicationWindow {
                                         wrapMode: Text.WordWrap
                                         text: qsTr("No apps are currently playing audio")
                                         font.family: win.sansFont
-                                        font.pixelSize: 13
+                                        font.pixelSize: win.fs(13)
                                         font.weight: Font.DemiBold
                                         color: pal.fg
                                     }
@@ -2552,7 +2429,7 @@ ApplicationWindow {
                                         wrapMode: Text.WordWrap
                                         text: qsTr("Start music, video, or a browser tab to balance per-app volume safely here.")
                                         font.family: win.sansFont
-                                        font.pixelSize: 11
+                                        font.pixelSize: win.fs(11)
                                         lineHeight: 1.4
                                         color: pal.textSecondary
                                     }
@@ -2561,7 +2438,7 @@ ApplicationWindow {
                         }
 
                         // =====================================================
-                        // TAB 2: PRESETS & SYSTEM (Custom Presets + Diagnostics)
+                        // TAB 2: PRESETS (Custom DSP Presets + System Diagnostics)
                         // =====================================================
                         Flickable {
                             visible: win.activeTab === 2
@@ -2577,11 +2454,10 @@ ApplicationWindow {
                                 width: parent.width
                                 spacing: 12
 
-                                // --- Save Custom Tuning Preset ---
                                 Text {
                                     text: qsTr("CUSTOM PRESETS")
                                     font.family: win.monoFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: win.fs(10)
                                     font.weight: Font.DemiBold
                                     font.letterSpacing: 1.1
                                     color: pal.muted
@@ -2591,30 +2467,27 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     spacing: 10
 
-                                    // Floating-label Material TextField styled with rounded smoked glass
                                     TextField {
                                         id: presetNameField
                                         Layout.fillWidth: true
-                                        Layout.preferredHeight: 42
+                                        Layout.preferredHeight: 40
                                         leftPadding: 14
                                         rightPadding: 14
                                         topPadding: 8
                                         bottomPadding: 8
                                         placeholderText: qsTr("Preset name")
                                         font.family: win.sansFont
-                                        font.pixelSize: 12
+                                        font.pixelSize: win.fs(12)
                                         color: pal.fg
                                         placeholderTextColor: pal.muted
-                                        Material.theme: Material.Dark
+                                        Material.theme: pal.isDark ? Material.Dark : Material.Light
                                         Material.accent: pal.primary
-                                        Material.roundedScale: Material.MediumScale
 
                                         background: Rectangle {
                                             radius: pal.controlRadius
                                             color: pal.panelWell
                                             border.width: 1
                                             border.color: presetNameField.activeFocus ? pal.accentRim : pal.borderSubtle
-                                            Behavior on border.color { ColorAnimation { duration: 130 } }
                                         }
 
                                         onAccepted: {
@@ -2632,15 +2505,7 @@ ApplicationWindow {
                                         active: presetNameField.text.trim().length > 0
                                         solidActive: true
                                         glowActive: true
-                                        primaryColor: pal.primary
-                                        secondaryColor: pal.secondary
-                                        accentTextColor: pal.onPrimary
-                                        surfaceColor: pal.panelElevated
-                                        borderColor: pal.borderSubtle
-                                        glassTopColor: pal.glassTop
-                                        textColor: pal.fg
-                                        mutedColor: pal.textSecondary
-                                        cornerRadius: pal.pillRadius
+                                        studioPalette: pal
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         horizontalPadding: 16
@@ -2655,7 +2520,6 @@ ApplicationWindow {
                                     }
                                 }
 
-                                // Saved preset smoked-glass rows
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 7
@@ -2671,12 +2535,7 @@ ApplicationWindow {
                                             radius: pal.controlRadius
                                             color: presetRowMouse.containsMouse ? pal.panelElevated : pal.panelWell
                                             border.width: 1
-                                            border.color: presetRowMouse.containsMouse
-                                                          ? pal.accentRim
-                                                          : pal.borderSubtle
-
-                                            Behavior on color { ColorAnimation { duration: 120 } }
-                                            Behavior on border.color { ColorAnimation { duration: 120 } }
+                                            border.color: presetRowMouse.containsMouse ? pal.accentRim : pal.borderSubtle
 
                                             RowLayout {
                                                 anchors.fill: parent
@@ -2687,20 +2546,19 @@ ApplicationWindow {
                                                 Text {
                                                     text: modelData.name
                                                     font.family: win.sansFont
-                                                    font.pixelSize: 12
+                                                    font.pixelSize: win.fs(12)
                                                     font.weight: Font.Medium
                                                     color: pal.fg
                                                     elide: Text.ElideRight
                                                     Layout.fillWidth: true
                                                 }
 
-                                                // Subtle profile pill tag
                                                 Rectangle {
                                                     visible: modelData.profile && String(modelData.profile).length > 0
                                                     implicitWidth: profTagText.implicitWidth + 12
                                                     implicitHeight: 20
                                                     radius: 10
-                                                    color: Qt.rgba(1.0, 1.0, 1.0, 0.05)
+                                                    color: Qt.rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.06)
                                                     border.width: 1
                                                     border.color: pal.borderSubtle
 
@@ -2718,25 +2576,17 @@ ApplicationWindow {
                                                     text: qsTr("Load")
                                                     clickable: true
                                                     active: true
-                                                    fontSize: 10
+                                                    fontSize: win.fs(10)
                                                     horizontalPadding: 10
                                                     verticalPadding: 3
-                                                    primaryColor: pal.primary
-                                                    surfaceColor: pal.panelFill
-                                                    borderColor: pal.borderSubtle
-                                                    glassTopColor: pal.glassTop
-                                                    textColor: pal.fg
-                                                    mutedColor: pal.textSecondary
-                                                    cornerRadius: pal.pillRadius
+                                                    studioPalette: pal
                                                     sansFont: win.sansFont
                                                     monoFont: win.monoFont
                                                     onClicked: if (backend) backend.loadUserPreset(modelData.name)
                                                 }
 
                                                 Rectangle {
-                                                    width: 24
-                                                    height: 24
-                                                    radius: 12
+                                                    width: 24; height: 24; radius: 12
                                                     color: delMouse.containsMouse
                                                            ? Qt.rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.24)
                                                            : "transparent"
@@ -2777,7 +2627,7 @@ ApplicationWindow {
                                     wrapMode: Text.WordWrap
                                     text: qsTr("No custom presets saved yet. Dial in your sound and save a snapshot above.")
                                     font.family: win.sansFont
-                                    font.pixelSize: 11
+                                    font.pixelSize: win.fs(11)
                                     color: pal.textSecondary
                                 }
 
@@ -2787,7 +2637,6 @@ ApplicationWindow {
                                     color: pal.grid
                                 }
 
-                                // --- Live Hardware & Driver Diagnostics ---
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 8
@@ -2795,7 +2644,7 @@ ApplicationWindow {
                                     Text {
                                         text: qsTr("SYSTEM DIAGNOSTICS")
                                         font.family: win.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: win.fs(10)
                                         font.weight: Font.DemiBold
                                         font.letterSpacing: 1.1
                                         color: pal.muted
@@ -2805,16 +2654,11 @@ ApplicationWindow {
                                     StudioStatusPill {
                                         text: qsTr("Refresh")
                                         clickable: true
-                                        fontSize: 10
+                                        fontSize: win.fs(10)
                                         horizontalPadding: 10
                                         verticalPadding: 4
+                                        studioPalette: pal
                                         primaryColor: pal.secondary
-                                        surfaceColor: pal.panelElevated
-                                        borderColor: pal.borderSubtle
-                                        glassTopColor: pal.glassTop
-                                        textColor: pal.fg
-                                        mutedColor: pal.textSecondary
-                                        cornerRadius: pal.pillRadius
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onClicked: if (backend) backend.refreshAll()
@@ -2824,16 +2668,11 @@ ApplicationWindow {
                                         text: win.diagnosticsCopied ? qsTr("Copied") : qsTr("Copy Diagnostics")
                                         clickable: true
                                         active: win.diagnosticsCopied
-                                        fontSize: 10
+                                        fontSize: win.fs(10)
                                         horizontalPadding: 11
                                         verticalPadding: 4
+                                        studioPalette: pal
                                         primaryColor: win.diagnosticsCopied ? win.studioOkDot : pal.primary
-                                        surfaceColor: pal.panelElevated
-                                        borderColor: pal.borderSubtle
-                                        glassTopColor: pal.glassTop
-                                        textColor: pal.fg
-                                        mutedColor: pal.textSecondary
-                                        cornerRadius: pal.pillRadius
                                         sansFont: win.sansFont
                                         monoFont: win.monoFont
                                         onClicked: {
@@ -2846,7 +2685,6 @@ ApplicationWindow {
                                     }
                                 }
 
-                                // Structured crisp aligned diagnostics table card
                                 Rectangle {
                                     Layout.fillWidth: true
                                     implicitHeight: diagColumn.implicitHeight + 22
@@ -2855,17 +2693,6 @@ ApplicationWindow {
                                     border.width: 1
                                     border.color: pal.borderSubtle
                                     clip: true
-
-                                    Rectangle {
-                                        anchors.top: parent.top
-                                        anchors.topMargin: 1
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.leftMargin: pal.controlRadius
-                                        anchors.rightMargin: pal.controlRadius
-                                        height: 1
-                                        color: pal.glassTop
-                                    }
 
                                     ColumnLayout {
                                         id: diagColumn
@@ -2904,7 +2731,7 @@ ApplicationWindow {
                                                         Layout.preferredWidth: 104
                                                         text: modelData.k
                                                         font.family: win.sansFont
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: win.fs(11)
                                                         color: pal.muted
                                                         elide: Text.ElideRight
                                                     }
@@ -2913,7 +2740,7 @@ ApplicationWindow {
                                                         Layout.fillWidth: true
                                                         text: modelData.v
                                                         font.family: win.monoFont
-                                                        font.pixelSize: 10
+                                                        font.pixelSize: win.fs(10)
                                                         color: pal.fg
                                                         elide: Text.ElideRight
                                                     }
@@ -2931,13 +2758,53 @@ ApplicationWindow {
                                 }
                             }
                         }
+
+                        // =====================================================
+                        // TAB 3: STYLE (Quick Appearance Controls + Studio Launcher)
+                        // =====================================================
+                        StudioThemeDrawer {
+                            visible: win.activeTab === 3
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            studioPalette: pal
+                            catalogSource: win.appearanceCatalog
+                            sansFont: win.sansFont
+                            monoFont: win.monoFont
+                            qaStaticRender: win.qaStaticRender
+                            languageKey: win._lang
+                            onOpenStudioRequested: function(sectionIndex) {
+                                win.appearanceTab = sectionIndex
+                                win.appearanceVisible = true
+                            }
+                        }
                     }
                 }
             }
         }
 
         // =====================================================================
-        // 4. FROSTED GLASS KEYBOARD SHORTCUTS OVERLAY (? / Esc)
+        // 4. FULL IN-APP APPEARANCE & SETTINGS STUDIO SLIDE-OVER (A / ,)
+        // =====================================================================
+        StudioAppearanceStudio {
+            id: appearanceStudio
+            anchors.fill: parent
+            shown: win.appearanceVisible
+            activeSection: win.appearanceTab
+            studioPalette: pal
+            catalogSource: win.appearanceCatalog
+            sansFont: win.sansFont
+            monoFont: win.monoFont
+            qaStaticRender: win.qaStaticRender
+            languageKey: win._lang
+            onActiveSectionChanged: {
+                if (win.appearanceTab !== activeSection)
+                    win.appearanceTab = activeSection
+            }
+            onCloseRequested: win.appearanceVisible = false
+        }
+
+        // =====================================================================
+        // 5. FROSTED GLASS KEYBOARD SHORTCUTS OVERLAY (? / Esc)
         // =====================================================================
         StudioHelpOverlay {
             anchors.fill: parent

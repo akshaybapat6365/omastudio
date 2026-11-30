@@ -24,13 +24,13 @@ Item {
 
     signal closeRequested()
 
-    readonly property int effectiveRadius: Math.max(14, root.cornerRadius)
+    readonly property int effectiveRadius: Math.max(0, root.cornerRadius)
 
     visible: opacity > 0.01
     opacity: shown ? 1.0 : 0.0
     Behavior on opacity { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
-    // Deep frosted obsidian atmospheric scrim.
+    // Deep frosted atmospheric scrim.
     Rectangle {
         anchors.fill: parent
         color: Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.80)
@@ -46,7 +46,7 @@ Item {
         anchors.centerIn: modal
         width: modal.width + 16
         height: modal.height + 16
-        radius: root.effectiveRadius + 8
+        radius: root.effectiveRadius > 0 ? root.effectiveRadius + 8 : 0
         color: Qt.rgba(0.0, 0.0, 0.0, 0.45)
     }
 
@@ -57,7 +57,7 @@ Item {
         width: Math.min(parent.width - 56, 680)
         implicitHeight: modalColumn.implicitHeight + 52
         radius: root.effectiveRadius
-        color: Qt.rgba(root.surfaceColor.r, root.surfaceColor.g, root.surfaceColor.b, 0.94)
+        color: Qt.rgba(root.surfaceColor.r, root.surfaceColor.g, root.surfaceColor.b, 0.95)
         border.width: 1
         border.color: root.accentRimColor
         clip: true
@@ -170,8 +170,9 @@ Item {
                     model: [
                         { key: "Space", desc: qsTr("Toggle A/B speaker bypass") },
                         { key: "1 – 4", desc: qsTr("Switch flagship Studio profile") },
-                        { key: "V", desc: qsTr("Cycle visualizer stage mode") },
-                        { key: "C", desc: qsTr("Cycle studio color palette") },
+                        { key: "V", desc: qsTr("Cycle all 6 GPU visualizer modes") },
+                        { key: "C", desc: qsTr("Cycle featured studio themes") },
+                        { key: "A / ,", desc: qsTr("Open Appearance & Settings Studio") },
                         { key: "D", desc: qsTr("Toggle ambient demo wave") },
                         { key: "M", desc: qsTr("Mute or unmute speakers") },
                         { key: "Ctrl+Z", desc: qsTr("Undo last tuning change") },
@@ -186,7 +187,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 12
 
-                        // Sculpted translucent smoked-glass keycap
+                        // Sculpted translucent glass keycap
                         Rectangle {
                             Layout.preferredWidth: Math.max(54, keyLabel.implicitWidth + 18)
                             Layout.preferredHeight: 26
@@ -242,7 +243,7 @@ Item {
             Text {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
-                text: qsTr("Tip: Drag knobs vertically, scroll for fine steps (hold Shift for micro steps), double-click any control to reset, or drag directly across the 3D Soundstage to sculpt width and depth.")
+                text: qsTr("Tip: Drag knobs vertically, scroll for fine steps (hold Shift for micro steps), double-click any control to reset, orbit the 3D Terrain with mouse & wheel, or sculpt width and depth directly across the 3D Stage.")
                 font.family: root.sansFont
                 font.pixelSize: 11
                 lineHeight: 1.4

@@ -30,6 +30,15 @@ inline double spectrumDbToNorm(double db) {
     return std::pow(linear, 0.90);
 }
 
+inline double applySensitivity(double v, double sensitivity) {
+    if (std::abs(sensitivity - 1.0) < 1e-4)
+        return clamp01(v);
+    const double scaled = std::max(0.0, v) * sensitivity;
+    if (scaled <= 0.82)
+        return clamp01(scaled);
+    return std::clamp(0.82 + 0.16 * std::tanh((scaled - 0.82) / 0.25), 0.0, 0.98);
+}
+
 inline double gaussian(double x, double center, double width) {
     const double d = (x - center) / width;
     return std::exp(-0.5 * d * d);
@@ -50,7 +59,7 @@ AudioAnalyzer::AudioAnalyzer(QObject *parent, bool forceOffscreen)
     m_restartTimer.setSingleShot(true);
     m_restartTimer.setInterval(1500);
     connect(&m_restartTimer, &QTimer::timeout, this, [this] {
-        if (m_monitoringEnabled && !m_demoMode && !m_offscreen)
+        if (m_windowVisible && m_monitoringEnabled && !m_demoMode && !m_offscreen)
             startCapture();
     });
 }
@@ -58,7 +67,7 @@ AudioAnalyzer::AudioAnalyzer(QObject *parent, bool forceOffscreen)
 AudioAnalyzer::~AudioAnalyzer() {
     m_frameTimer.stop();
     m_restartTimer.stop();
-    stopCapture();
+    stopCapture(/*blockingCleanup=*/true);
 }
 
 void AudioAnalyzer::initDspTables() {
@@ -193,7 +202,7 @@ double AudioAnalyzer::bandCenterHz(int bandIndex) {
     return kMinFreqHz * std::pow(ratio, static_cast<double>(idx) / static_cast<double>(kBandCount - 1));
 }
 
-QVariantList AudioAnalyzer::bands() const {
+QVariantList AudioAnalyzer::bandsVariant() const {
     if (m_bandsDirty) {
         m_bandsCache.clear();
         m_bandsCache.reserve(kBandCount);
@@ -204,7 +213,7 @@ QVariantList AudioAnalyzer::bands() const {
     return m_bandsCache;
 }
 
-QVariantList AudioAnalyzer::leftBands() const {
+QVariantList AudioAnalyzer::leftBandsVariant() const {
     if (m_leftBandsDirty) {
         m_leftBandsCache.clear();
         m_leftBandsCache.reserve(kBandCount);
@@ -215,7 +224,7 @@ QVariantList AudioAnalyzer::leftBands() const {
     return m_leftBandsCache;
 }
 
-QVariantList AudioAnalyzer::rightBands() const {
+QVariantList AudioAnalyzer::rightBandsVariant() const {
     if (m_rightBandsDirty) {
         m_rightBandsCache.clear();
         m_rightBandsCache.reserve(kBandCount);
@@ -226,7 +235,7 @@ QVariantList AudioAnalyzer::rightBands() const {
     return m_rightBandsCache;
 }
 
-QVariantList AudioAnalyzer::peakCaps() const {
+QVariantList AudioAnalyzer::peakCapsVariant() const {
     if (m_peakCapsDirty) {
         m_peakCapsCache.clear();
         m_peakCapsCache.reserve(kBandCount);
@@ -237,7 +246,7 @@ QVariantList AudioAnalyzer::peakCaps() const {
     return m_peakCapsCache;
 }
 
-QVariantList AudioAnalyzer::lissajousPoints() const {
+QVariantList AudioAnalyzer::lissajousPointsVariant() const {
     if (m_lissajousDirty) {
         m_lissajousCache.clear();
         m_lissajousCache.reserve(kLissajousCount);
@@ -256,6 +265,33 @@ void AudioAnalyzer::invalidateVariantCaches() {
     m_lissajousDirty = true;
 }
 
+void AudioAnalyzer::emitFrame() {
+    ++m_frameSerial;
+    invalidateVariantCaches();
+    emit frameUpdated();
+}
+
+void AudioAnalyzer::recordTickForFps() {
+    if (!m_fpsWindowTimer.isValid()) {
+        m_fpsWindowTimer.start();
+        m_fpsFrameCount = 1;
+        return;
+    }
+    ++m_fpsFrameCount;
+    const qint64 elapsedMs = m_fpsWindowTimer.elapsed();
+    if (elapsedMs >= 500) {
+        const double fps =
+            std::round((static_cast<double>(m_fpsFrameCount) * 1000.0 /
+                        static_cast<double>(elapsedMs)) * 10.0) / 10.0;
+        m_fpsFrameCount = 0;
+        m_fpsWindowTimer.restart();
+        if (std::abs(fps - m_measuredFps) >= 0.2) {
+            m_measuredFps = fps;
+            emit statsChanged();
+        }
+    }
+}
+
 void AudioAnalyzer::setTargetSink(const QString &sinkName) {
     QString normalized;
     const QString cleaned = isSafeSinkTarget(sinkName, &normalized) ? normalized : QString();
@@ -266,9 +302,8 @@ void AudioAnalyzer::setTargetSink(const QString &sinkName) {
     emit targetSinkChanged();
 
     // Re-bind live monitor stream to the newly selected speaker sink.
-    if (m_monitoring) {
+    if (m_monitoring)
         stopCapture();
-    }
     updateProcessState();
 }
 
@@ -292,8 +327,7 @@ void AudioAnalyzer::setDemoMode(bool enabled) {
     if (m_demoMode) {
         stopCapture();
         synthesizeDemoState(m_demoPhase, m_offscreen);
-        invalidateVariantCaches();
-        emit frameUpdated();
+        emitFrame();
     } else {
         m_receivedAudio = false;
         m_pcmResidual.clear();
@@ -309,13 +343,53 @@ void AudioAnalyzer::toggleDemoMode() {
 void AudioAnalyzer::setDemoFrame(double phase) {
     m_demoPhase = phase;
     synthesizeDemoState(phase, true);
-    invalidateVariantCaches();
-    emit frameUpdated();
+    emitFrame();
+}
+
+void AudioAnalyzer::setSensitivity(double value) {
+    const double clamped = std::clamp(std::isfinite(value) ? value : 1.0, 0.5, 2.0);
+    if (std::abs(clamped - m_sensitivity) < 1e-4)
+        return;
+    m_sensitivity = clamped;
+    emit sensitivityChanged();
+    if (m_demoMode && m_offscreen) {
+        synthesizeDemoState(m_demoPhase, true);
+        emitFrame();
+    }
+}
+
+void AudioAnalyzer::setEcoMode(bool enabled) {
+    if (m_ecoMode == enabled)
+        return;
+    m_ecoMode = enabled;
+    m_frameTimer.setInterval(m_ecoMode ? 33 : 16);
+    m_fpsWindowTimer.invalidate();
+    m_fpsFrameCount = 0;
+    emit ecoModeChanged();
+}
+
+void AudioAnalyzer::setWindowVisible(bool visible) {
+    if (m_windowVisible == visible)
+        return;
+    m_windowVisible = visible;
+    emit windowVisibleChanged();
+
+    updateProcessState();
+    updateTimerState();
+
+    if (!m_windowVisible) {
+        m_fpsWindowTimer.invalidate();
+        m_fpsFrameCount = 0;
+        if (m_measuredFps != 0.0) {
+            m_measuredFps = 0.0;
+            emit statsChanged();
+        }
+    }
 }
 
 void AudioAnalyzer::updateProcessState() {
     m_restartTimer.stop();
-    const bool shouldMonitor = m_monitoringEnabled && !m_demoMode && !m_offscreen
+    const bool shouldMonitor = m_windowVisible && m_monitoringEnabled && !m_demoMode && !m_offscreen
                                && !m_targetSink.isEmpty() && !m_pwCatPath.isEmpty();
     if (shouldMonitor) {
         if (!m_process)
@@ -326,17 +400,26 @@ void AudioAnalyzer::updateProcessState() {
 }
 
 void AudioAnalyzer::updateTimerState() {
-    const bool needTick = (m_demoMode && !m_offscreen) || m_monitoring || m_hasSignal;
+    const bool needTick = m_windowVisible && ((m_demoMode && !m_offscreen) || m_monitoring || m_hasSignal);
     if (needTick) {
-        if (!m_frameTimer.isActive())
+        if (!m_frameTimer.isActive()) {
+            m_frameTimer.setInterval(m_ecoMode ? 33 : 16);
             m_frameTimer.start();
+        }
     } else {
-        m_frameTimer.stop();
+        if (m_frameTimer.isActive())
+            m_frameTimer.stop();
+        m_fpsWindowTimer.invalidate();
+        m_fpsFrameCount = 0;
+        if (m_measuredFps != 0.0) {
+            m_measuredFps = 0.0;
+            emit statsChanged();
+        }
     }
 }
 
 void AudioAnalyzer::startCapture() {
-    if (m_offscreen || !m_monitoringEnabled || m_demoMode || m_pwCatPath.isEmpty())
+    if (!m_windowVisible || m_offscreen || !m_monitoringEnabled || m_demoMode || m_pwCatPath.isEmpty())
         return;
 
     QString safeSink;
@@ -354,7 +437,7 @@ void AudioAnalyzer::startCapture() {
     connect(proc, &QProcess::finished, this, &AudioAnalyzer::onProcessFinished);
     connect(proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
         stopCapture();
-        if (m_monitoringEnabled && !m_demoMode && !m_offscreen && !m_targetSink.isEmpty())
+        if (m_windowVisible && m_monitoringEnabled && !m_demoMode && !m_offscreen && !m_targetSink.isEmpty())
             m_restartTimer.start();
     });
 
@@ -384,20 +467,30 @@ void AudioAnalyzer::startCapture() {
     updateTimerState();
 }
 
-void AudioAnalyzer::stopCapture() {
+void AudioAnalyzer::stopCapture(bool blockingCleanup) {
     m_restartTimer.stop();
     if (m_process) {
         QProcess *proc = m_process;
         m_process = nullptr;
         proc->disconnect(this);
         if (proc->state() != QProcess::NotRunning) {
-            proc->terminate();
-            if (!proc->waitForFinished(120)) {
+            if (blockingCleanup) {
+                // Destructor-only bounded cleanup.
                 proc->kill();
-                proc->waitForFinished(300);
+                proc->waitForFinished(100);
+                proc->deleteLater();
+            } else {
+                // Non-blocking async termination on live GUI thread.
+                connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+                proc->terminate();
+                QTimer::singleShot(150, proc, [proc] {
+                    if (proc->state() != QProcess::NotRunning)
+                        proc->kill();
+                });
             }
+        } else {
+            proc->deleteLater();
         }
-        proc->deleteLater();
     }
     m_pcmResidual.clear();
     if (m_monitoring) {
@@ -416,7 +509,7 @@ void AudioAnalyzer::onProcessFinished(int /*exitCode*/, QProcess::ExitStatus /*e
         m_monitoring = false;
         emit monitoringChanged();
     }
-    if (m_monitoringEnabled && !m_demoMode && !m_offscreen && !m_targetSink.isEmpty()) {
+    if (m_windowVisible && m_monitoringEnabled && !m_demoMode && !m_offscreen && !m_targetSink.isEmpty()) {
         m_restartTimer.start();
     }
     updateTimerState();
@@ -485,11 +578,17 @@ void AudioAnalyzer::pushInterleavedStereo(const float *interleaved, int frameCou
 }
 
 void AudioAnalyzer::onTick() {
+    if (!m_windowVisible) {
+        m_frameTimer.stop();
+        return;
+    }
+
+    recordTickForFps();
+
     if (m_demoMode) {
-        m_demoPhase += 0.018;
+        m_demoPhase += m_ecoMode ? 0.036 : 0.018;
         synthesizeDemoState(m_demoPhase, false);
-        invalidateVariantCaches();
-        emit frameUpdated();
+        emitFrame();
         return;
     }
 
@@ -500,7 +599,7 @@ void AudioAnalyzer::onTick() {
     } else {
         decayToSilence();
         if (!m_hasSignal && !m_monitoring)
-            m_frameTimer.stop();
+            updateTimerState();
     }
 }
 
@@ -549,8 +648,9 @@ void AudioAnalyzer::runFftChannel(const std::array<float, kRingSize> &ring,
 
 void AudioAnalyzer::computeBandsFromSpectrum(const std::array<float, kFftSize / 2 + 1> &magL,
                                              const std::array<float, kFftSize / 2 + 1> &magR) {
-    const auto extractChannelBand = [](const std::array<float, kFftSize / 2 + 1> &mag,
-                                       const BandBinRange &r) -> float {
+    const double sens = m_sensitivity;
+    const auto extractChannelBand = [sens](const std::array<float, kFftSize / 2 + 1> &mag,
+                                           const BandBinRange &r) -> float {
         double amp = 0.0;
         if (r.binHi <= r.binLo) {
             const int b0 = std::clamp(static_cast<int>(std::floor(r.exactBin)), 1, kFftSize / 2 - 1);
@@ -570,7 +670,7 @@ void AudioAnalyzer::computeBandsFromSpectrum(const std::array<float, kFftSize / 
         }
 
         const double db = 20.0 * std::log10(amp + 1e-9) + r.tiltGainDb;
-        return static_cast<float>(spectrumDbToNorm(db));
+        return static_cast<float>(applySensitivity(spectrumDbToNorm(db), sens));
     };
 
     double bassSum = 0.0;
@@ -580,13 +680,16 @@ void AudioAnalyzer::computeBandsFromSpectrum(const std::array<float, kFftSize / 
     int midCount = 0;
     int trebleCount = 0;
 
+    const float attackAlpha = m_ecoMode ? 0.78f : 0.62f;
+    const float decayAlpha = m_ecoMode ? 0.30f : 0.17f;
+
     for (int i = 0; i < kBandCount; ++i) {
         const float rawL = extractChannelBand(magL, m_bandRanges[i]);
         const float rawR = extractChannelBand(magR, m_bandRanges[i]);
         const float rawMono = std::max(rawL, rawR) * 0.65f + 0.35f * 0.5f * (rawL + rawR);
 
-        const auto smooth = [](float current, float target) -> float {
-            const float alpha = (target > current) ? 0.62f : 0.17f;
+        const auto smooth = [attackAlpha, decayAlpha](float current, float target) -> float {
+            const float alpha = (target > current) ? attackAlpha : decayAlpha;
             const float next = current + alpha * (target - current);
             return (next < 0.0008f) ? 0.0f : std::clamp(next, 0.0f, 1.0f);
         };
@@ -624,16 +727,20 @@ void AudioAnalyzer::computeBandsFromSpectrum(const std::array<float, kFftSize / 
 }
 
 void AudioAnalyzer::updatePeakCaps() {
+    const int holdFrames = m_ecoMode ? 9 : 18;
+    const float gravity = m_ecoMode ? 0.0036f : 0.0018f;
+    const float maxFall = m_ecoMode ? 0.060f : 0.032f;
+
     for (int i = 0; i < kBandCount; ++i) {
         const float b = m_bands[i];
         if (b >= m_peakCaps[i]) {
             m_peakCaps[i] = b;
-            m_peakHoldFrames[i] = 18;
+            m_peakHoldFrames[i] = holdFrames;
             m_peakFallVel[i] = 0.0f;
         } else if (m_peakHoldFrames[i] > 0) {
             --m_peakHoldFrames[i];
         } else {
-            m_peakFallVel[i] = std::min(m_peakFallVel[i] + 0.0018f, 0.032f);
+            m_peakFallVel[i] = std::min(m_peakFallVel[i] + gravity, maxFall);
             m_peakCaps[i] = std::max(b, m_peakCaps[i] - m_peakFallVel[i]);
             if (m_peakCaps[i] < 0.001f)
                 m_peakCaps[i] = 0.0f;
@@ -688,14 +795,16 @@ void AudioAnalyzer::analyzeCurrentBuffer() {
     m_levelLeft = smoothLevel(m_levelLeft, targetLvlL);
     m_levelRight = smoothLevel(m_levelRight, targetLvlR);
 
-    const auto updatePeakHold = [](double &peak, int &hold, double level) {
+    const int holdTicks = m_ecoMode ? 21 : 42;
+    const double peakDrop = m_ecoMode ? 0.020 : 0.010;
+    const auto updatePeakHold = [holdTicks, peakDrop](double &peak, int &hold, double level) {
         if (level >= peak) {
             peak = level;
-            hold = 42;
+            hold = holdTicks;
         } else if (hold > 0) {
             --hold;
         } else {
-            peak = std::max(level, peak - 0.010);
+            peak = std::max(level, peak - peakDrop);
         }
     };
     updatePeakHold(m_peakLeft, m_peakLeftHold, m_levelLeft);
@@ -737,13 +846,11 @@ void AudioAnalyzer::analyzeCurrentBuffer() {
     m_momentaryLufs += 0.32 * (targetLufs - m_momentaryLufs);
 
     // 128 Mid/Side 45-degree rotated Lissajous vectorscope points from the newest 512 frames.
-    // Convention: vertical +M = (L+R)/sqrt(2), horizontal +S = (R-L)/sqrt(2), so L tilts
-    // 45° upper-left and R tilts 45° upper-right.
     constexpr int kVecStride = 4;
     constexpr int kVecSpan = kLissajousCount * kVecStride;
     const int vecStart = (m_ringWritePos - kVecSpan + kRingSize) & (kRingSize - 1);
     const double peakRef = std::max({rmsL * 2.2, rmsR * 2.2, peakAbsL, peakAbsR, 0.08});
-    const double autoGain = std::clamp(0.84 / peakRef, 0.72, 3.2);
+    const double autoGain = std::clamp(0.84 / peakRef, 0.72, 3.2) * std::sqrt(m_sensitivity);
 
     for (int i = 0; i < kLissajousCount; ++i) {
         const int idx = (vecStart + i * kVecStride) & (kRingSize - 1);
@@ -755,17 +862,17 @@ void AudioAnalyzer::analyzeCurrentBuffer() {
     }
 
     m_hasSignal = signalPresent || m_levelLeft > 0.015 || m_levelRight > 0.015;
-    invalidateVariantCaches();
-    emit frameUpdated();
+    emitFrame();
 }
 
 void AudioAnalyzer::decayToSilence() {
     bool anyActive = false;
 
+    const float bandDecay = m_ecoMode ? 0.72f : 0.84f;
     for (int i = 0; i < kBandCount; ++i) {
-        m_bands[i] *= 0.84f;
-        m_leftBands[i] *= 0.84f;
-        m_rightBands[i] *= 0.84f;
+        m_bands[i] *= bandDecay;
+        m_leftBands[i] *= bandDecay;
+        m_rightBands[i] *= bandDecay;
         if (m_bands[i] < 0.001f)
             m_bands[i] = 0.0f;
         if (m_leftBands[i] < 0.001f)
@@ -816,14 +923,12 @@ void AudioAnalyzer::decayToSilence() {
     }
 
     m_hasSignal = anyActive;
-    invalidateVariantCaches();
-    emit frameUpdated();
+    emitFrame();
 }
 
 void AudioAnalyzer::synthesizeDemoState(double phase, bool deterministic) {
     // Rich, sculpted studio mastering reference contour with distinct musical peaks,
-    // valleys, and natural L/R stereo micro-variation spanning 0.16..0.84 (never ceiling-clipped)
-    // so Aurora ribbons weave dramatically and Mirror Bars gleam with floating peak caps.
+    // valleys, and natural L/R stereo micro-variation so 3D Terrain, Aurora, and Bars gleam.
     const double groovePulse = std::pow(0.5 + 0.5 * std::sin(phase * 2.4 - 0.35), 2.0);
     const double swellA = 0.5 + 0.5 * std::sin(phase * 1.15 + 0.4);
     const double swellB = 0.5 + 0.5 * std::cos(phase * 0.90 + 1.1);
@@ -839,7 +944,6 @@ void AudioAnalyzer::synthesizeDemoState(double phase, bool deterministic) {
     for (int i = 0; i < kBandCount; ++i) {
         const double u = static_cast<double>(i) / static_cast<double>(kBandCount - 1);
 
-        // Distinct, non-overlapping harmonic formants across 24 Hz - 20 kHz.
         const double subPeak = (0.44 + 0.22 * groovePulse) * gaussian(u, 0.11, 0.052);
         const double bassPunch = (0.34 + 0.18 * groovePulse) * gaussian(u, 0.23, 0.055);
         const double warmBody = (0.36 + 0.14 * swellA) * gaussian(u, 0.39, 0.068);
@@ -847,44 +951,42 @@ void AudioAnalyzer::synthesizeDemoState(double phase, bool deterministic) {
         const double stereoShimmer = (0.32 + 0.16 * swellA) * gaussian(u, 0.74, 0.062);
         const double silkAir = (0.18 + 0.13 * airShimmer) * gaussian(u, 0.88, 0.055);
 
-        // Fine musical overtone modulation so individual bars breathe organically.
         const double overtoneL = 0.055 * std::sin(u * 34.0 + phase * 2.2)
                                  + 0.036 * std::cos(u * 58.0 - phase * 1.6);
         const double overtoneR = 0.055 * std::sin(u * 34.0 + phase * 2.2 + 1.15)
                                  + 0.038 * std::cos(u * 52.0 - phase * 1.9 + 0.95);
 
-        // Coherent mono sub-bass widening gracefully into expressive stereo L/R interplay above 180 Hz.
         const double stereoWeight = clamp01((u - 0.18) * 1.30);
         const double stereoWeave = stereoWeight * (0.115 * std::sin(u * 15.5 + phase * 1.5)
                                                    + 0.058 * std::cos(u * 26.0 - phase * 2.1));
 
-        // Base noise floor tilts gently across the spectrum without flattening the valleys.
         const double floorBed = 0.14 + 0.10 * std::sin(u * kPi);
         const double formants = subPeak + bassPunch + warmBody + vocalMid + stereoShimmer + silkAir;
         const double highRoll = (u > 0.86) ? std::max(0.28, 1.0 - (u - 0.86) * 4.4) : 1.0;
 
-        // Soft headroom compression keeps dynamic peaks expressive below 0.88 (zero flat-top clipping).
-        const auto shapeDynamic = [](double raw) {
+        const auto shapeDynamic = [this](double raw) {
             const double pos = std::max(0.0, raw);
-            return std::clamp(0.87 * std::tanh(pos * 1.12), 0.04, 0.86);
+            const double shaped = std::clamp(0.87 * std::tanh(pos * 1.12), 0.04, 0.86);
+            return applySensitivity(shaped, m_sensitivity);
         };
 
         const double valL = shapeDynamic((floorBed + formants + overtoneL + stereoWeave) * highRoll);
         const double valR = shapeDynamic((floorBed + formants + overtoneR - stereoWeave) * highRoll);
-        const double valMono = std::clamp(std::max(valL, valR) * 0.68 + 0.32 * 0.5 * (valL + valR), 0.04, 0.86);
+        const double valMono = std::clamp(std::max(valL, valR) * 0.68 + 0.32 * 0.5 * (valL + valR), 0.04, 0.96);
 
         if (deterministic) {
             m_leftBands[i] = static_cast<float>(valL);
             m_rightBands[i] = static_cast<float>(valR);
             m_bands[i] = static_cast<float>(valMono);
             const double capLift = 0.042 + 0.045 * (0.5 + 0.5 * std::sin(i * 0.91 + phase * 2.1));
-            m_peakCaps[i] = static_cast<float>(std::clamp(std::max(valL, valR) + capLift, 0.06, 0.94));
+            m_peakCaps[i] = static_cast<float>(std::clamp(std::max(valL, valR) + capLift, 0.06, 0.98));
             m_peakHoldFrames[i] = 14;
             m_peakFallVel[i] = 0.0f;
         } else {
-            m_leftBands[i] += 0.34f * (static_cast<float>(valL) - m_leftBands[i]);
-            m_rightBands[i] += 0.34f * (static_cast<float>(valR) - m_rightBands[i]);
-            m_bands[i] += 0.34f * (static_cast<float>(valMono) - m_bands[i]);
+            const float step = m_ecoMode ? 0.52f : 0.34f;
+            m_leftBands[i] += step * (static_cast<float>(valL) - m_leftBands[i]);
+            m_rightBands[i] += step * (static_cast<float>(valR) - m_rightBands[i]);
+            m_bands[i] += step * (static_cast<float>(valMono) - m_bands[i]);
         }
 
         const double f = m_bandRanges[i].centerHz;

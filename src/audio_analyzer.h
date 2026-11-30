@@ -10,13 +10,16 @@
 #include <QVariantList>
 
 #include <array>
+#include <cstdint>
 #include <vector>
 
-// Real-time 60 fps stereo FFT spectrum analyzer, ballistic level/LUFS meter,
-// and Mid/Side Lissajous vectorscope feed for Studio Audio (`omastudio`).
+// Real-time 60 fps (or 30 fps eco) stereo FFT spectrum analyzer, ballistic level/LUFS
+// meter, and Mid/Side Lissajous vectorscope feed for Studio Audio (`omastudio v2.0.0`).
 //
-// Strictly passive output-sink monitor only: captures exclusively from an
-// explicit speaker sink's `.monitor` via `pw-cat` when monitoring is enabled
+// Exposes zero-copy const std::array getters + frameSerial() for direct C++ GPU texture
+// and QtQuick3D vertex-buffer consumption (zero per-frame QVariantList boxing).
+// Strictly passive output-sink monitor only: captures exclusively from an explicit
+// speaker sink's `.monitor` via `pw-cat` when monitoring is enabled, window is visible,
 // and the Qt platform is not offscreen. Never opens or captures microphones.
 class AudioAnalyzer : public QObject {
     Q_OBJECT
@@ -40,11 +43,18 @@ class AudioAnalyzer : public QObject {
     Q_PROPERTY(double stereoWidth READ stereoWidth NOTIFY frameUpdated)
     Q_PROPERTY(double momentaryLufs READ momentaryLufs NOTIFY frameUpdated)
 
-    Q_PROPERTY(QVariantList bands READ bands NOTIFY frameUpdated)
-    Q_PROPERTY(QVariantList leftBands READ leftBands NOTIFY frameUpdated)
-    Q_PROPERTY(QVariantList rightBands READ rightBands NOTIFY frameUpdated)
-    Q_PROPERTY(QVariantList peakCaps READ peakCaps NOTIFY frameUpdated)
-    Q_PROPERTY(QVariantList lissajousPoints READ lissajousPoints NOTIFY frameUpdated)
+    Q_PROPERTY(double sensitivity READ sensitivity WRITE setSensitivity NOTIFY sensitivityChanged)
+    Q_PROPERTY(bool ecoMode READ ecoMode WRITE setEcoMode NOTIFY ecoModeChanged)
+    Q_PROPERTY(double measuredFps READ measuredFps NOTIFY statsChanged)
+    Q_PROPERTY(bool windowVisible READ windowVisible WRITE setWindowVisible NOTIFY windowVisibleChanged)
+    Q_PROPERTY(quint64 frameSerial READ frameSerial NOTIFY frameUpdated)
+
+    // Backwards-compatible lazy-cached QVariantList properties (never boxed unless read by QML).
+    Q_PROPERTY(QVariantList bands READ bandsVariant NOTIFY frameUpdated)
+    Q_PROPERTY(QVariantList leftBands READ leftBandsVariant NOTIFY frameUpdated)
+    Q_PROPERTY(QVariantList rightBands READ rightBandsVariant NOTIFY frameUpdated)
+    Q_PROPERTY(QVariantList peakCaps READ peakCapsVariant NOTIFY frameUpdated)
+    Q_PROPERTY(QVariantList lissajousPoints READ lissajousPointsVariant NOTIFY frameUpdated)
 
 public:
     static constexpr int kFftSize = 2048;
@@ -77,24 +87,41 @@ public:
     double stereoWidth() const { return m_stereoWidth; }
     double momentaryLufs() const { return m_momentaryLufs; }
 
-    QVariantList bands() const;
-    QVariantList leftBands() const;
-    QVariantList rightBands() const;
-    QVariantList peakCaps() const;
-    QVariantList lissajousPoints() const;
+    double sensitivity() const { return m_sensitivity; }
+    bool ecoMode() const { return m_ecoMode; }
+    double measuredFps() const { return m_measuredFps; }
+    bool windowVisible() const { return m_windowVisible; }
+    uint64_t frameSerial() const { return m_frameSerial; }
 
-    // Zero-allocation fast-path accessors for SpectrumItem::paint() and tests.
+    // Zero-copy C++ direct array accessors for GpuVisualizerItem, SonicMeshGeometry & FirCurveItem.
+    const std::array<float, kBandCount> &bands() const { return m_bands; }
+    const std::array<float, kBandCount> &leftBands() const { return m_leftBands; }
+    const std::array<float, kBandCount> &rightBands() const { return m_rightBands; }
+    const std::array<float, kBandCount> &peakCaps() const { return m_peakCaps; }
+    const std::array<QPointF, kLissajousCount> &lissajousPoints() const { return m_lissajous; }
+
+    // Backwards-compatible C++ *Data() aliases.
     const std::array<float, kBandCount> &bandsData() const { return m_bands; }
     const std::array<float, kBandCount> &leftBandsData() const { return m_leftBands; }
     const std::array<float, kBandCount> &rightBandsData() const { return m_rightBands; }
     const std::array<float, kBandCount> &peakCapsData() const { return m_peakCaps; }
     const std::array<QPointF, kLissajousCount> &lissajousData() const { return m_lissajous; }
 
+    // Lazy QVariantList accessors for QML compatibility (zero cost when unused).
+    QVariantList bandsVariant() const;
+    QVariantList leftBandsVariant() const;
+    QVariantList rightBandsVariant() const;
+    QVariantList peakCapsVariant() const;
+    QVariantList lissajousPointsVariant() const;
+
     Q_INVOKABLE void setTargetSink(const QString &sinkName);
     Q_INVOKABLE void setMonitoringEnabled(bool enabled);
     Q_INVOKABLE void setDemoMode(bool enabled);
     Q_INVOKABLE void toggleDemoMode();
     Q_INVOKABLE void setDemoFrame(double phase);
+    Q_INVOKABLE void setSensitivity(double value);
+    Q_INVOKABLE void setEcoMode(bool enabled);
+    Q_INVOKABLE void setWindowVisible(bool visible);
 
     // Direct PCM ingestion and synchronous analysis entry points for unit tests.
     void pushInterleavedStereo(const float *interleaved, int frameCount);
@@ -113,6 +140,10 @@ signals:
     void targetSinkChanged();
     void demoModeChanged();
     void frameUpdated();
+    void sensitivityChanged();
+    void ecoModeChanged();
+    void statsChanged();
+    void windowVisibleChanged();
 
 private:
     struct BiquadState {
@@ -143,7 +174,7 @@ private:
     void initDspTables();
     void updateProcessState();
     void startCapture();
-    void stopCapture();
+    void stopCapture(bool blockingCleanup = false);
     void onProcessOutput();
     void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void onTick();
@@ -157,12 +188,20 @@ private:
     void updatePeakCaps();
     void updateTimerState();
     void invalidateVariantCaches();
+    void emitFrame();
+    void recordTickForFps();
 
     bool m_offscreen = false;
     bool m_monitoringEnabled = false;
     bool m_monitoring = false;
     bool m_demoMode = false;
     bool m_hasSignal = false;
+    bool m_windowVisible = true;
+    bool m_ecoMode = false;
+    double m_sensitivity = 1.0;
+    double m_measuredFps = 0.0;
+    uint64_t m_frameSerial = 0;
+
     QString m_targetSink;
     QString m_pwCatPath;
 
@@ -170,6 +209,8 @@ private:
     QTimer m_frameTimer;
     QTimer m_restartTimer;
     QElapsedTimer m_lastAudioTimer;
+    QElapsedTimer m_fpsWindowTimer;
+    int m_fpsFrameCount = 0;
     bool m_receivedAudio = false;
     QByteArray m_pcmResidual;
 
@@ -226,7 +267,7 @@ private:
     double m_stereoWidth = 0.0;
     double m_momentaryLufs = -60.0;
 
-    // Lazy QVariantList caches so QML / unit tests get exact lists without per-frame churn.
+    // Lazy QVariantList caches so QML compatibility never churns per frame.
     mutable bool m_bandsDirty = true;
     mutable bool m_leftBandsDirty = true;
     mutable bool m_rightBandsDirty = true;

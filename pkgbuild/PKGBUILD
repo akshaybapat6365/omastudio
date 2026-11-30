@@ -1,11 +1,11 @@
 pkgname=omastudio
-pkgver=1.1.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc='Native Omarchy desktop console for Studio Ultra speaker DSP, soundstage and live audio visualization'
+pkgdesc='Native Omarchy GPU 3D audio console for Studio Ultra speaker DSP, Appearance Studio, soundstage and live audio visualization'
 arch=('x86_64' 'aarch64')
 license=('MIT')
-depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'pipewire')
-makedepends=('gcc' 'make')
+depends=('qt6-base' 'qt6-declarative' 'qt6-quick3d' 'qt6-svg' 'qt6-wayland' 'pipewire')
+makedepends=('gcc' 'make' 'qt6-shadertools')
 options=('!debug')
 source=()
 sha256sums=()

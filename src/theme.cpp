@@ -40,8 +40,7 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
 
     // Corners follow Hyprland's effective rounding, which themes and personal
-    // overrides can both set, so ask hyprctl rather than reading its config.
-    // Without Hyprland the corners stay sharp, like Omarchy's default.
+    // overrides can both set, so ask hyprctl asynchronously rather than blocking GUI.
     m_hyprctl = !hyprctl.isEmpty()
                     ? hyprctl
                     : directory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE")
@@ -67,7 +66,8 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
                     emit changed();
                 }
             });
-    m_roundingPoll.setInterval(1000);
+    // Calm 4s poll in live GUI; 1s when an explicit test hyprctl mock is injected.
+    m_roundingPoll.setInterval(hyprctl.isEmpty() ? 4000 : 1000);
     connect(&m_roundingPoll, &QTimer::timeout, this, &Theme::refreshRounding);
     if (!m_hyprctl.isEmpty())
         m_roundingPoll.start();
@@ -75,14 +75,31 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
 }
 
 Theme::~Theme() {
+    m_roundingPoll.stop();
+    m_roundingTimeout.stop();
     if (m_roundingProcess.state() != QProcess::NotRunning) {
         m_roundingProcess.kill();
-        m_roundingProcess.waitForFinished(1000);
+        m_roundingProcess.waitForFinished(100); // Destructor-only bounded cleanup
+    }
+}
+
+void Theme::setWindowActive(bool active) {
+    if (m_windowActive == active)
+        return;
+    m_windowActive = active;
+    if (m_hyprctl.isEmpty())
+        return;
+    if (m_windowActive) {
+        if (!m_roundingPoll.isActive())
+            m_roundingPoll.start();
+        refreshRounding();
+    } else {
+        m_roundingPoll.stop();
     }
 }
 
 void Theme::refreshRounding() {
-    if (m_hyprctl.isEmpty() || m_roundingProcess.state() != QProcess::NotRunning)
+    if (!m_windowActive || m_hyprctl.isEmpty() || m_roundingProcess.state() != QProcess::NotRunning)
         return;
     m_roundingProcess.start(m_hyprctl,
                             {QStringLiteral("-j"), QStringLiteral("getoption"),
@@ -126,8 +143,7 @@ void Theme::reload() {
         m_watcher.removePaths(paths);
 
     // A theme switch replaces symlinks and files, so watch the parents too and
-    // re-arm after every change. Watching the nearest existing ancestor means
-    // installing Omarchy later works without restarting the app.
+    // re-arm after every change.
     QString ancestor = m_directory;
     while (!QFileInfo::exists(ancestor) && ancestor != QLatin1String("/"))
         ancestor = QFileInfo(ancestor).absolutePath();

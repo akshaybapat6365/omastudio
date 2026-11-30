@@ -5,14 +5,26 @@
         <file alias="StudioAmbientBackdrop.qml">StudioAmbientBackdrop.qml</file>
         <file alias="StudioLogoMark.qml">StudioLogoMark.qml</file>
         <file alias="StudioSpectrumBar.qml">StudioSpectrumBar.qml</file>
+        <file alias="StudioGpuViz.qml">StudioGpuViz.qml</file>
+        <file alias="Studio3DLandscape.qml">Studio3DLandscape.qml</file>
+        <file alias="Studio3DStage.qml">Studio3DStage.qml</file>
         <file alias="StudioSoundstage.qml">StudioSoundstage.qml</file>
         <file alias="StudioKnob.qml">StudioKnob.qml</file>
         <file alias="StudioProfileCard.qml">StudioProfileCard.qml</file>
         <file alias="StudioSlider.qml">StudioSlider.qml</file>
         <file alias="StudioMeter.qml">StudioMeter.qml</file>
         <file alias="StudioStatusPill.qml">StudioStatusPill.qml</file>
+        <file alias="StudioColorPicker.qml">StudioColorPicker.qml</file>
+        <file alias="StudioThemeDrawer.qml">StudioThemeDrawer.qml</file>
+        <file alias="StudioAppearanceStudio.qml">StudioAppearanceStudio.qml</file>
         <file alias="StudioHelpOverlay.qml">StudioHelpOverlay.qml</file>
+        <file alias="omastudio.svg">../pkgbuild/omastudio.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="shaders/ambient_backdrop.frag.qsb">shaders/ambient_backdrop.frag.qsb</file>
+        <file alias="shaders/oled_meter.frag.qsb">shaders/oled_meter.frag.qsb</file>
+        <file alias="shaders/aurora_spectrum.frag.qsb">shaders/aurora_spectrum.frag.qsb</file>
+        <file alias="shaders/oled_bars.frag.qsb">shaders/oled_bars.frag.qsb</file>
+        <file alias="shaders/vectorscope.frag.qsb">shaders/vectorscope.frag.qsb</file>
     </qresource>
 </RCC>

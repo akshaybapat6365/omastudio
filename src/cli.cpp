@@ -4,6 +4,7 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QTextStream>
 #include <cstdio>
 #include <memory>
@@ -36,6 +37,30 @@ void emitErr(const QString &text, QString *capture) {
     err << text;
     if (!text.endsWith(QLatin1Char('\n')))
         err << '\n';
+}
+
+// Headless CLI-only synchronous process runner (never used by the GUI event loop).
+Backend::SyncRunner makeHeadlessSyncRunner() {
+    return [](const QString &program, const QStringList &args) -> Backend::CommandResult {
+        const QString exe = Backend::findExecutable(program);
+        if (exe.isEmpty())
+            return {-1, {}, QStringLiteral("Executable not found: %1").arg(program), false};
+
+        QProcess proc;
+        proc.start(exe, args);
+        if (!proc.waitForStarted(2000)) {
+            return {-1, {},
+                    QStringLiteral("Failed to start %1: %2").arg(program, proc.errorString()),
+                    false};
+        }
+        if (!proc.waitForFinished(8000)) {
+            proc.kill();
+            proc.waitForFinished(500);
+            return {-1, {}, QStringLiteral("Timed out running %1").arg(program), true};
+        }
+        return {proc.exitCode(), QString::fromUtf8(proc.readAllStandardOutput()),
+                QString::fromUtf8(proc.readAllStandardError()), true};
+    };
 }
 
 QString usageText() {
@@ -92,7 +117,7 @@ int run(const QStringList &args, Backend *injectedBackend, QString *stdoutCaptur
     }
     if (cmd == QLatin1String("-v") || cmd == QLatin1String("--version") ||
         cmd == QLatin1String("version")) {
-        emitOut(QStringLiteral("omastudio 1.1.0"), stdoutCapture);
+        emitOut(QStringLiteral("omastudio 2.0.0"), stdoutCapture);
         return 0;
     }
 
@@ -102,6 +127,7 @@ int run(const QStringList &args, Backend *injectedBackend, QString *stdoutCaptur
         Backend::Options opts;
         opts.enableLivePolling = false;
         opts.enableAutoMonitor = false;
+        opts.runner = makeHeadlessSyncRunner();
         owned = std::make_unique<Backend>(opts);
         backend = owned.get();
     }

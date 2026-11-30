@@ -3,17 +3,19 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
 #include <functional>
 
-// Real-time PipeWire, speaker-profile, ALSA hardware telemetry, per-app mixer,
-// undo/redo history, and atomic preset storage backend for OmaStudio.
+// 100% Non-Blocking Async PipeWire, speaker-profile, ALSA hardware telemetry,
+// per-app mixer, undo/redo history, and atomic preset storage backend for OmaStudio v2.0.0.
 class Backend : public QObject {
     Q_OBJECT
 
@@ -90,7 +92,7 @@ public:
         QString ipc4ModprobePath;
         bool enableLivePolling = true;
         bool enableAutoMonitor = false;
-        SyncRunner runner;
+        SyncRunner runner; // Used ONLY by headless CLI (`cli.cpp`) and unit-test mocks.
     };
 
     struct DspState {
@@ -179,6 +181,7 @@ public:
     double levelRight() const { return m_levelRight; }
     Q_INVOKABLE void setPreviewLevels(double left, double right);
     Q_INVOKABLE void setMonitoringEnabled(bool enabled);
+    Q_INVOKABLE void setWindowActive(bool active);
 
     // Hardware & Pipeline Telemetry
     QString engineVersion() const { return QStringLiteral("Studio Ultra v2.0 · 64-bit AVX2"); }
@@ -209,6 +212,7 @@ public:
     Q_INVOKABLE QVariantMap statusSnapshot() const;
 
     // Static helpers exposed for unit tests and CLI validation.
+    static QString findExecutable(const QString &name);
     static bool isValidProfileId(const QString &id);
     static bool isStudioProfileId(const QString &id);
     static QString sinkNodeForProfile(const QString &id);
@@ -232,15 +236,39 @@ signals:
     void preferencesChanged();
 
 private:
+    struct ParsedPwDump {
+        int nodeId = -1;
+        int resampleQuality = -1;
+        double latencyMs = -1.0;
+        DspState dsp;
+        bool hasDsp = false;
+    };
+
     void init();
-    CommandResult runCommand(const QString &program, const QStringList &args) const;
+    CommandResult runCommandSync(const QString &program, const QStringList &args) const;
+    void runAsyncCommand(const QString &program, const QStringList &args, int timeoutMs,
+                         std::function<void(CommandResult)> onDone);
+    void trackAsyncProc(QProcess *proc);
+    void pruneAsyncProcs();
     QString resolveExecutable(const QString &name) const;
     void setError(const QString &msg);
     void setStatus(const QString &msg);
 
     void refreshProfileAndPipeWire();
+    void applyResolvedProfileAndQueryPipeWire(const QString &rawProfile);
+    void applyParsedPipeWireNode(const ParsedPwDump &parsed, bool profileUpdated);
     void refreshVolume();
+    void refreshVolumeForSink(const QString &sink);
     void refreshHardwareTelemetry();
+    void applyHardwareTelemetryResults(const QString &liveSrcVer, const QString &dkmsOut,
+                                       bool dkmsOk, const QString &modOut, bool modOk,
+                                       const QString &swOut, bool swOk, const QString &prOut,
+                                       bool prOk);
+
+    static ParsedPwDump parsePwDumpJson(const QByteArray &rawJson, const QString &sinkNode,
+                                        const DspState &fallbackDsp);
+    static QVariantList parseSinkInputsJson(const QByteArray &rawJson);
+
     void loadPresetsFromDisk();
     bool savePresetsToDisk();
     void loadUiPreferences();
@@ -252,18 +280,30 @@ private:
     void flushPendingPorts();
     bool applyPortsSync(const QHash<QString, double> &ports, QString *errorOut = nullptr);
     void flushPendingVolume();
+    void flushPendingAppVolumes();
 
     void startMonitorProcess();
-    void stopMonitorProcess();
+    void stopMonitorProcess(bool blockingCleanup = false);
     void handleMonitorStdout();
 
     Options m_opt;
+    QThreadPool m_parsePool;
+    QVector<QPointer<QProcess>> m_activeProcs;
+
     QString m_activeProfile = QStringLiteral("studio-deep");
     QString m_lastStudioProfile = QStringLiteral("studio-deep");
     QString m_preBypassProfile = QStringLiteral("studio-deep");
     QString m_physicalSink;
     int m_activeNodeId = -1;
     bool m_busy = false;
+    bool m_windowActive = true;
+
+    // Async lane guards (prevent overlapping process storms)
+    bool m_pipeWireInFlight = false;
+    bool m_volumeInFlight = false;
+    bool m_appStreamsInFlight = false;
+    bool m_telemetryInFlight = false;
+    QElapsedTimer m_lastPollTimer;
 
     int m_speakerVolume = 55;
     bool m_speakerMuted = false;
@@ -276,13 +316,17 @@ private:
     QElapsedTimer m_lastUndoTimer;
 
     QHash<QString, double> m_pendingPorts;
+    QHash<int, int> m_pendingAppVolumes;
     QTimer m_portDebounce;
     QTimer m_volumeDebounce;
+    QTimer m_appVolDebounce;
     QTimer m_pollTimer;
     QTimer m_meterDecayTimer;
 
     QProcess *m_profileSwitchProc = nullptr;
     QProcess *m_pwCliProc = nullptr;
+    QProcess *m_volSetProc = nullptr;
+    QProcess *m_appVolProc = nullptr;
     QProcess *m_monitorProc = nullptr;
     bool m_monitorEnabled = false;
 

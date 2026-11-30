@@ -1,4 +1,4 @@
-QT += core gui qml quick quickcontrols2 testlib dbus
+QT += core gui qml quick quickcontrols2 quick3d concurrent testlib dbus
 CONFIG += c++17 testcase
 TARGET = omastudio_tests
 TEMPLATE = app
@@ -10,9 +10,10 @@ HEADERS += \
     ../src/backend.h \
     ../src/cli.h \
     ../src/fir_curve.h \
-    ../src/soundstage_item.h \
-    ../src/spectrum_item.h \
+    ../src/gpu_visualizer.h \
+    ../src/sonic_mesh_geometry.h \
     ../src/theme.h \
+    ../src/theme_catalog.h \
     ../src/translator.h
 
 SOURCES += \
@@ -21,7 +22,8 @@ SOURCES += \
     ../src/backend.cpp \
     ../src/cli.cpp \
     ../src/fir_curve.cpp \
-    ../src/soundstage_item.cpp \
-    ../src/spectrum_item.cpp \
+    ../src/gpu_visualizer.cpp \
+    ../src/sonic_mesh_geometry.cpp \
     ../src/theme.cpp \
+    ../src/theme_catalog.cpp \
     ../src/translator.cpp

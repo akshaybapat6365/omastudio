@@ -40,6 +40,9 @@ public:
     QString yellow() const { return m_yellow; }
     QString red() const { return m_red; }
     int radius() const { return m_radius; }
+    QString currentDirectory() const { return m_directory; }
+
+    Q_INVOKABLE void setWindowActive(bool active);
 
     static QString readAccent(const QString &path);
     static QString readColorKey(const QString &content, const QString &key,
@@ -67,6 +70,7 @@ private:
     QTimer m_debounce;
     QString m_hyprctl;
     int m_radius = 0;
+    bool m_windowActive = true;
     QProcess m_roundingProcess;
     QTimer m_roundingPoll;
     QTimer m_roundingTimeout;

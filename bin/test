@@ -2,11 +2,19 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-JOBS="${OMASTUDIO_BUILD_JOBS:-$(nproc)}"
+JOBS="${OMASTUDIO_BUILD_JOBS:-2}"
 mkdir -p "$ROOT/build/tests"
 cd "$ROOT/build/tests"
 
-qmake6 "$ROOT/tests/omastudio_tests.pro"
-make -j"$JOBS"
+run_pinned() {
+    if command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -ge 20 ]; then
+        taskset -c 12-19 nice -n 19 "$@"
+    else
+        nice -n 19 "$@"
+    fi
+}
+
+run_pinned qmake6 "$ROOT/tests/omastudio_tests.pro"
+run_pinned make -j"$JOBS"
 unset QT_QPA_PLATFORMTHEME
 QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 ./omastudio_tests "$@"

@@ -2,11 +2,39 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-JOBS="${OMASTUDIO_BUILD_JOBS:-$(nproc)}"
+JOBS="${OMASTUDIO_BUILD_JOBS:-2}"
+QSB="${QSB_BIN:-/usr/lib/qt6/bin/qsb}"
+
+if [ ! -x "$QSB" ]; then
+    QSB="$(command -v qsb || true)"
+fi
+
+if [ -d "$ROOT/src/shaders" ]; then
+    for frag in "$ROOT"/src/shaders/*.frag; do
+        [ -f "$frag" ] || continue
+        out="${frag}.qsb"
+        if [ ! -f "$out" ] || [ "$frag" -nt "$out" ]; then
+            if [ -z "$QSB" ] || [ ! -x "$QSB" ]; then
+                echo "error: Qt Shader Baker (qsb) not found at /usr/lib/qt6/bin/qsb" >&2
+                exit 1
+            fi
+            "$QSB" --glsl "100 es,120,150" --hlsl 50 --msl 12 -o "$out" "$frag"
+        fi
+    done
+fi
+
 mkdir -p "$ROOT/build"
 cd "$ROOT/build"
 
-qmake6 "$ROOT/omastudio.pro"
-make -j"$JOBS"
+run_pinned() {
+    if command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -ge 20 ]; then
+        taskset -c 12-19 nice -n 19 "$@"
+    else
+        nice -n 19 "$@"
+    fi
+}
+
+run_pinned qmake6 "$ROOT/omastudio.pro"
+run_pinned make -j"$JOBS"
 
 echo "Built $ROOT/build/omastudio"
